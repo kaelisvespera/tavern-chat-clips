@@ -1,5 +1,13 @@
-export async function openReaderRegexDialog({ doc, context, rules, capturedCount = 0, parseFile, onSave }) {
-    const draft = rules.map(rule => ({ ...rule }));
+import { normalizeReaderRules } from './reader-regex.js';
+
+export async function openReaderRegexDialog({ doc, context, capturedRules, initialRules, parseFile, onApply }) {
+    const drafts = {
+        capturedRules: capturedRules.map(rule => ({ ...rule })),
+        uploadedRules: initialRules.map(rule => ({ ...rule })),
+    };
+    let scope = drafts.capturedRules.length ? 'capturedRules' : 'uploadedRules';
+    let draft = drafts[scope];
+    const filters = new Map();
     let importing = false;
     let editing = null;
     const rowErrors = new Map();
@@ -26,8 +34,21 @@ export async function openReaderRegexDialog({ doc, context, rules, capturedCount
     heading.style.margin = '0';
     const description = doc.createElement('p');
     description.style.margin = '0';
-    description.textContent = '正则按全列表顺序用于收藏阅读与截图。分组用于筛选，点应用保存改动。';
-    if (capturedCount > 0) description.append(` 本条收藏另存有 ${capturedCount} 条原正则。`);
+    const scopes = doc.createElement('div');
+    scopes.setAttribute('role', 'group');
+    scopes.setAttribute('aria-label', '正则作用范围');
+    scopes.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;';
+    const scopesByKey = new Map([
+        ['capturedRules', '本条收藏'],
+        ['uploadedRules', '阅读规则'],
+    ].map(([key, title]) => {
+        const button = action(title);
+        button.style.minHeight = '36px';
+        button.setAttribute('data-th-reader-regex-scope', key);
+        button.addEventListener('click', () => selectScope(key));
+        scopes.append(button);
+        return [key, { title, button }];
+    }));
 
     const choose = action('导入正则 JSON');
     choose.style.cssText = 'width:fit-content;min-height:36px;margin:0;';
@@ -58,7 +79,6 @@ export async function openReaderRegexDialog({ doc, context, rules, capturedCount
 
     const empty = doc.createElement('p');
     empty.style.margin = '0';
-    empty.textContent = '还没有导入的阅读正则。请选择酒馆导出的正则 JSON。';
     const list = doc.createElement('ol');
     list.setAttribute('aria-label', '正则应用顺序');
     list.style.cssText = 'margin:0;padding-inline-start:1.5em;max-height:min(38vh,18rem);overflow:auto;overscroll-behavior:contain;';
@@ -155,8 +175,37 @@ export async function openReaderRegexDialog({ doc, context, rules, capturedCount
         }
     }
 
-    function updateList() {
-        const selected = filter.value;
+    function updateScopeButtons() {
+        for (const [key, { title, button }] of scopesByKey) {
+            const active = key === scope;
+            const count = drafts[key].length;
+            button.textContent = title + '（' + count + '）';
+            button.setAttribute('aria-label', title + '，' + count + ' 条');
+            button.setAttribute('aria-pressed', String(active));
+            button.style.borderColor = active ? 'var(--SmartThemeQuoteColor, currentColor)' : '';
+            button.style.fontWeight = active ? '700' : '';
+        }
+    }
+
+    function selectScope(nextScope) {
+        if (nextScope === scope) return;
+        filters.set(scope, filter.value);
+        scope = nextScope;
+        draft = drafts[scope];
+        editing = null;
+        editor.style.display = 'none';
+        library.style.display = 'grid';
+        status.textContent = '';
+        error.textContent = '';
+        updateList(filters.get(scope) ?? 'all');
+    }
+
+    function updateList(selected = filter.value) {
+        updateScopeButtons();
+        description.textContent = scope === 'capturedRules'
+            ? '这些规则按列表顺序用于本条收藏的阅览和截图。'
+            : '这些规则按列表顺序用于所有收藏的阅览和截图。';
+        empty.textContent = scope === 'capturedRules' ? '本条收藏暂无正则。' : '暂无共享阅读规则。';
         const groups = new Map(draft.map(rule => [groupKey(rule), rule.group || '未分组']));
         const options = [['all', '全部分组'], ...groups].map(([value, label]) => {
             const option = doc.createElement('option');
@@ -222,13 +271,14 @@ export async function openReaderRegexDialog({ doc, context, rules, capturedCount
         }));
     }
 
-    filter.addEventListener('change', updateList);
+    filter.addEventListener('change', () => updateList());
     create.addEventListener('click', () => {
         const rule = {
             scriptName: '', group: '', findRegex: '', replaceString: '', trimStrings: [],
             placement: [1, 2, 3], markdownOnly: true, promptOnly: false, disabled: false,
         };
         draft.push(rule);
+        updateScopeButtons();
         openEditor(rule);
     });
     choose.addEventListener('click', () => fileInput.click());
@@ -236,6 +286,7 @@ export async function openReaderRegexDialog({ doc, context, rules, capturedCount
         const files = Array.from(fileInput.files ?? []);
         fileInput.value = '';
         if (!files.length) return;
+        const destination = scope;
         importing = true;
         choose.disabled = true;
         status.textContent = '正在读取正则文件…';
@@ -249,7 +300,7 @@ export async function openReaderRegexDialog({ doc, context, rules, capturedCount
                     failed.push(file.name);
                     continue;
                 }
-                draft.push(...parsed);
+                drafts[destination].push(...parsed);
                 added += parsed.length;
             } catch {
                 failed.push(file.name);
@@ -257,14 +308,14 @@ export async function openReaderRegexDialog({ doc, context, rules, capturedCount
         }
         importing = false;
         choose.disabled = false;
-        status.textContent = added ? `已添加 ${added} 条正则。` : '';
+        status.textContent = added ? '已在「' + scopesByKey.get(destination).title + '」添加 ' + added + ' 条正则。' : '';
         if (failed.length) error.textContent = `未能导入 ${failed.join('、')}。请选择酒馆导出的正则 JSON。`;
-        if (added) filter.value = 'all';
-        updateList();
+        if (added) filters.set(destination, 'all');
+        updateList(added && destination === scope ? 'all' : filter.value);
     });
 
     library.append(addActions, fileInput, groupLabel, empty, list);
-    content.append(heading, description, library, editor, status, error);
+    content.append(heading, scopes, description, library, editor, status, error);
     updateList();
     return await context.callGenericPopup(content, context.POPUP_TYPE.CONFIRM, '', {
         label: heading,
@@ -275,17 +326,27 @@ export async function openReaderRegexDialog({ doc, context, rules, capturedCount
         async onClosing(popup) {
             if (popup.result !== context.POPUP_RESULT.AFFIRMATIVE) return true;
             if (importing) return false;
-            try {
-                if (await onSave([...draft]) !== false) return true;
-            } catch (failure) {
-                const index = failure?.ruleIndex ?? failure?.index;
-                if (Number.isInteger(index) && draft[index]) {
-                    const rule = draft[index];
-                    rowErrors.set(rule, failure.message || '请检查此条正则。');
-                    error.textContent = '';
-                    openEditor(rule);
+            const normalized = {};
+            for (const [key, rules] of Object.entries(drafts)) {
+                try {
+                    normalized[key] = normalizeReaderRules(rules);
+                } catch (failure) {
+                    selectScope(key);
+                    const rule = rules[failure.ruleIndex];
+                    if (rule) {
+                        rowErrors.set(rule, failure.message);
+                        error.textContent = '';
+                        openEditor(rule);
+                    } else {
+                        error.textContent = failure.message;
+                    }
                     return false;
                 }
+            }
+            try {
+                if (await onApply(normalized) !== false) return true;
+            } catch {
+                // Keep the drafts available when saving fails.
             }
             error.textContent = '未能保存阅读正则，请重试。';
             return false;

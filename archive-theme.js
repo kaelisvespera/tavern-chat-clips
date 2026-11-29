@@ -74,7 +74,6 @@ export function applyArchiveProseTheme(container) {
   collect(container, BODY, false, false);
   for (const { node, color, font } of protectedElements) {
     if (!node.style) continue;
-    node.style.setProperty('--th-reading-scale', '1');
     if (color) node.style.setProperty('color', color, 'important');
     if (font) node.style.setProperty('font-family', font, 'important');
   }
@@ -90,6 +89,94 @@ export function applyArchiveProseTheme(container) {
     const color = 'var(' + tone + ', inherit)';
     element.style.setProperty('color', tone === BODY ? 'var(--th-archive-foreground, ' + color + ')' : color, 'important');
     element.style.setProperty('font-family', 'var(' + FONT + ', inherit)', 'important');
+  }
+}
+
+// Older snapshots resolved currentColor into hard-coded paint. Apply theme tones on the reader DOM.
+export function applyArchiveCardTheme(root, isFrame = false) {
+  const owner = root.ownerDocument;
+  const view = owner.defaultView;
+  const canvas = owner.createElement('canvas');
+  canvas.width = canvas.height = 1;
+  const context = canvas.getContext('2d', { willReadFrequently: true });
+  const solid = new Map();
+  const writes = [];
+  const pseudoRules = [];
+  const decorated = [];
+  const scope = isFrame ? '' : '#th-reading-modal .th-modal-message ';
+  const sides = ['top', 'right', 'bottom', 'left'];
+  const bodyInk = 'var(--th-archive-foreground, var(--SmartThemeBodyColor, currentColor))';
+  const themeInk = tone => tone === BODY ? bodyInk : 'var(' + tone + ', ' + bodyInk + ')';
+
+  function hasBacking(style) {
+    if (style.backgroundImage !== 'none') return true;
+    const color = style.backgroundColor;
+    if (!context || color === 'transparent' || color === 'rgba(0, 0, 0, 0)') return false;
+    if (!solid.has(color)) {
+      context.clearRect(0, 0, 1, 1);
+      context.fillStyle = color;
+      context.fillRect(0, 0, 1, 1);
+      solid.set(color, context.getImageData(0, 0, 1, 1).data[3] >= 128);
+    }
+    return solid.get(color);
+  }
+
+  function borderPaint(style, ink, inheritsOnly = false) {
+    return sides.filter(side => {
+      const edge = 'border-' + side + '-';
+      return parseFloat(style.getPropertyValue(edge + 'width')) > 0
+        && (!inheritsOnly || style.getPropertyValue(edge + 'color') === style.color);
+    }).map(side => ['border-' + side + '-color', ink]);
+  }
+
+  function visit(element, tone, insideCard) {
+    if (element.matches('script, style, template, iframe, svg, canvas, img, video, audio, pre, code, .mes_img_container')) return;
+    const isProse = element.matches(READER_PROSE);
+    const isCard = insideCard || (element !== root && !isProse
+      && (element.matches(FROZEN) || element.hasAttribute(AUTHORED) || element.hasAttribute('class') || element.hasAttribute('style')));
+    if (!isCard) {
+      for (const child of element.children) visit(child, tone, false);
+      return;
+    }
+
+    const style = view.getComputedStyle(element);
+    if (hasBacking(style)) return;
+    const directText = Array.from(element.childNodes, node => node.nodeType === 3 ? node.data : '').join('').trim();
+    const quoted = element.localName === 'blockquote'
+      || /^(?:\u300c[\s\S]*\u300d|\u300e[\s\S]*\u300f|\u201c[\s\S]*\u201d|\u00ab[\s\S]*\u00bb|"[\s\S]*")$/.test(directText);
+    const nextTone = quoted ? QUOTE : toneFor(element, tone);
+    const ink = themeInk(nextTone);
+    const declarations = borderPaint(style, ink);
+    if (directText && !isProse) declarations.push(['color', ink]);
+    if (declarations.length) writes.push({ element, declarations });
+
+    const id = decorated.length;
+    const selector = '[data-th-archive-ink="' + id + '"]';
+    const before = pseudoRules.length;
+    for (const pseudo of ['::before', '::after']) {
+      const paint = view.getComputedStyle(element, pseudo);
+      if (paint.content === 'none' || paint.content === 'normal') continue;
+      const changes = borderPaint(paint, ink, true);
+      if (paint.backgroundColor === paint.color || paint.backgroundColor === style.color) changes.push(['background-color', ink]);
+      if (paint.content !== '""' && paint.content !== "''") changes.push(['color', ink]);
+      if (!changes.length) continue;
+      const body = changes.map(([property, value]) => property + ':' + value + '!important').join(';');
+      pseudoRules.push(scope + selector.repeat(3) + pseudo + '{' + body + '}');
+    }
+    if (pseudoRules.length > before) decorated.push(element);
+
+    for (const child of element.children) visit(child, nextTone, true);
+  }
+
+  visit(root, BODY, isFrame);
+  for (const { element, declarations } of writes) {
+    for (const [property, value] of declarations) element.style.setProperty(property, value, 'important');
+  }
+  if (pseudoRules.length) {
+    const style = owner.createElement('style');
+    decorated.forEach((element, id) => element.setAttribute('data-th-archive-ink', String(id)));
+    style.textContent = pseudoRules.join('\n');
+    (isFrame ? owner.head : root).append(style);
   }
 }
 
@@ -112,19 +199,18 @@ export const ARCHIVE_FRAME_THEME_STYLE = `
     color-scheme: var(--th-archive-color-scheme, normal);
     color: var(--th-archive-foreground, var(--SmartThemeBodyColor, inherit));
     font-family: var(--th-archive-font-family, var(--mainFontFamily, inherit));
-    font-size: var(--th-archive-font-size, var(--mainFontSize, medium));
+    font-size: calc(var(--mainFontSize, 16px) * var(--th-reading-scale, 1));
   }
 `;
 
-export function syncArchiveFrameTheme(frame, hostStyle, chatStyle) {
+export function syncArchiveFrameTheme(frame, hostStyle, chatStyle, readerSize = '16px') {
   const rule = frame.contentDocument?.head.querySelector('style[data-th-archive-theme]')?.sheet?.cssRules[0];
   if (!rule) return;
   const { style } = rule;
   for (const name of ARCHIVE_THEME_TOKENS) style.setProperty(name, hostStyle.getPropertyValue(name).trim());
-  style.setProperty('--mainFontSize', hostStyle.fontSize);
+  style.setProperty('--mainFontSize', readerSize);
   style.setProperty('--th-archive-foreground', chatStyle?.color ?? '');
   style.setProperty('--th-archive-font-family', chatStyle?.fontFamily ?? '');
-  style.setProperty('--th-archive-font-size', chatStyle?.fontSize ?? '');
   style.setProperty('--th-archive-color-scheme', (chatStyle ?? hostStyle).colorScheme);
 }
 

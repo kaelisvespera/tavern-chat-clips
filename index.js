@@ -1,7 +1,7 @@
 // 原脚本：千秋梦。经授权移植到 TauriTavern。
 import { css } from '/lib.js';
 import { download } from '/scripts/utils.js';
-import { applyArchiveProseTheme, ARCHIVE_FRAME_THEME_STYLE, LEGACY_PROSE_STYLE, markArchiveFormatting, opaqueThemeColor, READER_PROSE, syncArchiveFrameTheme } from './archive-theme.js';
+import { applyArchiveCardTheme, applyArchiveProseTheme, ARCHIVE_FRAME_THEME_STYLE, LEGACY_PROSE_STYLE, markArchiveFormatting, opaqueThemeColor, READER_PROSE, syncArchiveFrameTheme } from './archive-theme.js';
 import { createTavernChatHelper, installChatSearchEntrypoints } from './tt-entry.js';
 import { freezeRenderedAppearance } from './rendered-appearance.js';
 import { openReaderRegexDialog } from './reader-regex-dialog.js';
@@ -234,10 +234,9 @@ import { convertV1Backup, readV1Favorites } from './v1-migration.js';
       larger.disabled = size >= READING_SIZE_MAX;
       reset.textContent = `${size}%`;
       reset.setAttribute('aria-label', `恢复默认字号，当前 ${size}%`);
-      content.querySelectorAll(READER_SIZE_FRAME).forEach(frame => {
-        applyReaderSizeToFrame(frame);
-        fitFavoriteFrame(frame);
-      });
+      const frames = favoriteFrames(content);
+      frames.forEach(applyReaderSizeToFrame);
+      for (const frame of frames.toReversed()) fitFavoriteFrame(frame);
     }
 
     function changeSize(size) {
@@ -503,10 +502,17 @@ import { convertV1Backup, readV1Favorites } from './v1-migration.js';
     if (scroller) scroller.scrollTop = scrollTop;
   }
 
+  function favoriteFrames(root) {
+    const selector = `${FRAME_MARKER} > iframe`;
+    const frames = Array.from(root.querySelectorAll(selector));
+    for (const frame of frames) frames.push(...(frame.contentDocument?.querySelectorAll(selector) ?? []));
+    return frames;
+  }
+
   function watchArchiveTheme(message, favorite) {
     archiveThemeObserver?.disconnect();
-    const frames = Array.from(message.querySelectorAll(`${FRAME_MARKER} > iframe`));
-    for (const frame of frames) frames.push(...(frame.contentDocument?.querySelectorAll(`${FRAME_MARKER} > iframe`) ?? []));
+    const frames = favoriteFrames(message);
+    frames.forEach(applyReaderSizeToFrame);
 
     const isUser = favorite.role === 'user';
     const isSystem = favorite.role === 'system';
@@ -519,7 +525,8 @@ import { convertV1Backup, readV1Favorites } from './v1-migration.js';
       const hostStyle = parentWin.getComputedStyle(doc.body);
       const scroller = message.closest('.th-modal-body');
       const scrollTop = scroller.scrollTop;
-      for (const frame of frames) syncArchiveFrameTheme(frame, hostStyle, chatStyle);
+      const readerSize = parentWin.getComputedStyle(message).getPropertyValue('--th-reader-base-size').trim();
+      for (const frame of frames) syncArchiveFrameTheme(frame, hostStyle, chatStyle, readerSize);
       for (const frame of frames.toReversed()) fitFavoriteFrame(frame);
       scroller.scrollTop = scrollTop;
     };
@@ -530,6 +537,12 @@ import { convertV1Backup, readV1Favorites } from './v1-migration.js';
     archiveThemeObserver.observe(doc.body, options);
     const customStyle = doc.getElementById('custom-style');
     if (customStyle) archiveThemeObserver.observe(customStyle, { childList: true, characterData: true, subtree: true });
+
+    applyArchiveCardTheme(message);
+    for (const frame of frames) {
+      const root = frame.contentDocument?.documentElement;
+      if (root) applyArchiveCardTheme(root, true);
+    }
   }
 
   function applyReaderSizeToFrame(frame) {
@@ -599,8 +612,7 @@ import { convertV1Backup, readV1Favorites } from './v1-migration.js';
 
     const marker = doc.createElement('div');
     const messageId = Number.isInteger(favorite.messageId) ? favorite.messageId : '';
-    const readingSize = `:where(body){font-size:calc(var(--th-archive-font-size, ${computed.fontSize}) * var(--th-reading-scale, 1))}`;
-    const html = `<html><head><style>${LEGACY_PROSE_STYLE}${readingSize}</style>${styles.map(node => node.outerHTML).join('')}</head><body style="${escapeHtml(style.cssText)}"><div id="chat"><div class="mes" mesid="${messageId}" is_user="${favorite.role === 'user'}" is_system="${favorite.role === 'system'}"><div class="mes_block"><div class="mes_text">${template.innerHTML}</div></div></div></div></body></html>`;
+    const html = `<html><head><style>${LEGACY_PROSE_STYLE}</style>${styles.map(node => node.outerHTML).join('')}</head><body style="${escapeHtml(style.cssText)}"><div id="chat"><div class="mes" mesid="${messageId}" is_user="${favorite.role === 'user'}" is_system="${favorite.role === 'system'}"><div class="mes_block"><div class="mes_text">${template.innerHTML}</div></div></div></div></body></html>`;
     saveFrameSource(marker, html);
     target.replaceChildren(marker);
     mountFavoriteFrame(marker, true);
@@ -932,18 +944,49 @@ import { convertV1Backup, readV1Favorites } from './v1-migration.js';
     const context = parentWin.SillyTavern.getContext();
     const captured = await readReaderRuleSet(fav.readerRegexSetId);
     const result = await openReaderRegexDialog({
-      doc, context, rules: uploadedReaderRules, capturedCount: captured.length,
+      doc, context, capturedRules: captured, initialRules: uploadedReaderRules,
       parseFile: parseReaderRegexFile,
-      async onSave(draft) {
-        const rules = normalizeReaderRules(draft);
+      async onApply({ capturedRules, uploadedRules }) {
+        const editCaptured = JSON.stringify(capturedRules) !== JSON.stringify(captured);
+        const editUploaded = JSON.stringify(uploadedRules) !== JSON.stringify(uploadedReaderRules);
+        if (!editCaptured && !editUploaded) return true;
+
+        const set = editCaptured ? await makeReaderRuleSet(capturedRules) : null;
+        const ruleSetId = set?.uuid ?? null;
         await new Promise((resolve, reject) => {
-          const tx = db.transaction([PAYLOAD_STORE_NAME], 'readwrite');
-          tx.objectStore(PAYLOAD_STORE_NAME).put({ uuid: READER_REGEX_UPLOADS_ID, rules });
+          const tx = db.transaction([STORE_NAME, PAYLOAD_STORE_NAME], 'readwrite');
+          const payloads = tx.objectStore(PAYLOAD_STORE_NAME);
+          if (editUploaded) payloads.put({ uuid: READER_REGEX_UPLOADS_ID, rules: uploadedRules });
+          if (editCaptured) {
+            const favorites = tx.objectStore(STORE_NAME);
+            const request = favorites.get(fav.id);
+            request.onsuccess = () => {
+              const record = request.result;
+              if (!record || record.uuid !== fav.uuid || record.deletedAt != null
+                || record.readerRegexSetId !== fav.readerRegexSetId) {
+                tx.abort();
+                return;
+              }
+              if (set) rememberReaderRuleSet(payloads, set);
+              record.readerRegexSetId = ruleSetId;
+              favorites.put(record);
+            };
+          }
           tx.oncomplete = resolve;
-          tx.onabort = () => reject(tx.error);
+          tx.onabort = () => reject(tx.error || new Error('Could not save favorite regex'));
         });
-        uploadedReaderRules = rules;
-        readerHtmlCache.clear();
+        if (editCaptured) {
+          fav.readerRegexSetId = ruleSetId;
+          if (set) readerRuleSetCache.delete(ruleSetId);
+          const favorite = state.favorites.find(item => item.id === fav.id);
+          if (favorite) favorite.readerRegexSetId = ruleSetId;
+          readerHtmlCache.delete(fav.uuid);
+        }
+        if (editUploaded) {
+          uploadedReaderRules = uploadedRules;
+          readerHtmlCache.clear();
+        }
+        return true;
       },
     });
     if (result === context.POPUP_RESULT.AFFIRMATIVE && state.modalVisible) {
@@ -1775,6 +1818,7 @@ import { convertV1Backup, readV1Favorites } from './v1-migration.js';
 }
 
 .th-modal-content {
+  --th-reader-base-size: 16px;
   position: relative;
   display: flex;
   flex-direction: column;
@@ -2053,7 +2097,7 @@ textarea[data-th-reading-font-css] {
 }
 
 .th-modal-message {
-  font-size: calc(1.14em * var(--th-reading-scale, 1));
+  font-size: calc(var(--th-reader-base-size) * var(--th-reading-scale, 1));
   line-height: 1.9;
   color: var(--th-archive-foreground, var(--SmartThemeBodyColor, var(--text-color-high, #f5f6ff)));
   margin: 0 auto 40px;
@@ -2177,6 +2221,7 @@ textarea[data-th-reading-font-css] {
 
 @media (max-width: 768px) {
   .th-modal-content {
+    --th-reader-base-size: 15px;
     width: calc(100vw - 32px);
     border-radius: 16px;
   }
@@ -2203,7 +2248,6 @@ textarea[data-th-reading-font-css] {
   }
 
   .th-modal-message {
-    font-size: calc(15px * var(--th-reading-scale, 1));
     line-height: 1.8;
     max-width: 95%;
   }
@@ -2224,6 +2268,7 @@ textarea[data-th-reading-font-css] {
 
 @media (max-width: 480px) {
   .th-modal-content {
+    --th-reader-base-size: 14px;
     width: calc(100vw - 24px);
     border-radius: 14px;
   }
@@ -2250,7 +2295,6 @@ textarea[data-th-reading-font-css] {
   }
 
   .th-modal-message {
-    font-size: calc(14px * var(--th-reading-scale, 1));
     line-height: 1.75;
     margin-bottom: 32px;
     max-width: 100%;
@@ -2748,7 +2792,7 @@ textarea[data-th-reading-font-css] {
     const textSnapshot = fav.readerContentType === 'text';
     const uploads = uploadedReaderRules;
     const raw = fav.editedMessage ?? fav.message;
-    if ((!textSnapshot && !uploads.length) || typeof raw !== 'string' || !raw.trim()) return null;
+    if ((!textSnapshot && !uploads.length && !fav.readerRegexSetId) || typeof raw !== 'string' || !raw.trim()) return null;
     const context = parentWin.SillyTavern.getContext();
     const user = context.name1 ?? '';
     const char = fav.charName ?? fav.characterName;
