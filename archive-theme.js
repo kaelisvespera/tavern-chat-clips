@@ -87,12 +87,13 @@ export function applyArchiveProseTheme(container) {
       element.append(node);
     }
     element.setAttribute('data-th-reader-prose', '');
-    element.style.setProperty('color', 'var(' + tone + ', inherit)', 'important');
+    const color = 'var(' + tone + ', inherit)';
+    element.style.setProperty('color', tone === BODY ? 'var(--th-archive-foreground, ' + color + ')' : color, 'important');
     element.style.setProperty('font-family', 'var(' + FONT + ', inherit)', 'important');
   }
 }
 
-const LEGACY_TOKENS = [
+const ARCHIVE_THEME_TOKENS = [
   BODY, QUOTE, EMPHASIS, UNDERLINE, FONT,
   '--SmartThemeBlurTintColor', '--SmartThemeChatTintColor', '--SmartThemeBorderColor', '--SmartThemeShadowColor',
   '--SmartThemeUserMesBlurTintColor', '--SmartThemeBotMesBlurTintColor', '--SmartThemeBlurStrength',
@@ -106,10 +107,25 @@ export const LEGACY_PROSE_STYLE = `
   :where(.mes_text pre) { max-inline-size: 100%; overflow-x: auto; }
 `;
 
-export function syncLegacyArchiveTheme(frame, hostStyle) {
-  const style = frame.contentDocument?.documentElement?.style;
-  if (!style) return;
-  for (const name of LEGACY_TOKENS) style.setProperty(name, hostStyle.getPropertyValue(name).trim());
+export const ARCHIVE_FRAME_THEME_STYLE = `
+  :where(html) {
+    color-scheme: var(--th-archive-color-scheme, normal);
+    color: var(--th-archive-foreground, var(--SmartThemeBodyColor, inherit));
+    font-family: var(--th-archive-font-family, var(--mainFontFamily, inherit));
+    font-size: var(--th-archive-font-size, var(--mainFontSize, medium));
+  }
+`;
+
+export function syncArchiveFrameTheme(frame, hostStyle, chatStyle) {
+  const rule = frame.contentDocument?.head.querySelector('style[data-th-archive-theme]')?.sheet?.cssRules[0];
+  if (!rule) return;
+  const { style } = rule;
+  for (const name of ARCHIVE_THEME_TOKENS) style.setProperty(name, hostStyle.getPropertyValue(name).trim());
+  style.setProperty('--mainFontSize', hostStyle.fontSize);
+  style.setProperty('--th-archive-foreground', chatStyle?.color ?? '');
+  style.setProperty('--th-archive-font-family', chatStyle?.fontFamily ?? '');
+  style.setProperty('--th-archive-font-size', chatStyle?.fontSize ?? '');
+  style.setProperty('--th-archive-color-scheme', (chatStyle ?? hostStyle).colorScheme);
 }
 
 export function opaqueThemeColor(owner, cssColor) {

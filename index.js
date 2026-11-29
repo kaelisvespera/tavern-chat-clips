@@ -1,7 +1,7 @@
 // 原脚本：千秋梦。经授权移植到 TauriTavern。
 import { css } from '/lib.js';
 import { download } from '/scripts/utils.js';
-import { applyArchiveProseTheme, LEGACY_PROSE_STYLE, markArchiveFormatting, opaqueThemeColor, READER_PROSE, syncLegacyArchiveTheme } from './archive-theme.js';
+import { applyArchiveProseTheme, ARCHIVE_FRAME_THEME_STYLE, LEGACY_PROSE_STYLE, markArchiveFormatting, opaqueThemeColor, READER_PROSE, syncArchiveFrameTheme } from './archive-theme.js';
 import { createTavernChatHelper, installChatSearchEntrypoints } from './tt-entry.js';
 import { freezeRenderedAppearance } from './rendered-appearance.js';
 import { openReaderRegexDialog } from './reader-regex-dialog.js';
@@ -62,7 +62,7 @@ import { convertV1Backup, readV1Favorites } from './v1-migration.js';
 
   let db = null;
   let readingFont = null;
-  let legacyThemeObserver = null;
+  let archiveThemeObserver = null;
   let uploadedReaderRules = [];
   const readerHtmlCache = new Map();
   const readerRuleSetCache = new Map();
@@ -503,24 +503,33 @@ import { convertV1Backup, readV1Favorites } from './v1-migration.js';
     if (scroller) scroller.scrollTop = scrollTop;
   }
 
-  function watchLegacyArchiveTheme(message) {
-    legacyThemeObserver?.disconnect();
-    legacyThemeObserver = null;
-    const frames = Array.from(message.querySelectorAll('iframe'));
-    for (const frame of frames) frames.push(...(frame.contentDocument?.querySelectorAll('iframe') ?? []));
-    const themed = frames.filter(frame => frame.matches(READER_SIZE_FRAME) || frame.hasAttribute('data-th-reader-theme-frame'));
-    if (!themed.length) return;
+  function watchArchiveTheme(message, favorite) {
+    archiveThemeObserver?.disconnect();
+    const frames = Array.from(message.querySelectorAll(`${FRAME_MARKER} > iframe`));
+    for (const frame of frames) frames.push(...(frame.contentDocument?.querySelectorAll(`${FRAME_MARKER} > iframe`) ?? []));
 
+    const isUser = favorite.role === 'user';
+    const isSystem = favorite.role === 'system';
+    const selector = `#chat .mes[is_user="${isUser}"][is_system="${isSystem}"] .mes_text`;
     const update = () => {
-      const style = parentWin.getComputedStyle(doc.body);
-      for (const frame of themed) syncLegacyArchiveTheme(frame, style);
-      for (const frame of themed.toReversed()) refitFavoriteFrameAfterToggle(frame);
+      const liveMessage = doc.querySelector(selector);
+      const chatStyle = liveMessage ? parentWin.getComputedStyle(liveMessage) : null;
+      message.style.setProperty('--th-archive-foreground', chatStyle?.color ?? '');
+      if (!frames.length) return;
+      const hostStyle = parentWin.getComputedStyle(doc.body);
+      const scroller = message.closest('.th-modal-body');
+      const scrollTop = scroller.scrollTop;
+      for (const frame of frames) syncArchiveFrameTheme(frame, hostStyle, chatStyle);
+      for (const frame of frames.toReversed()) fitFavoriteFrame(frame);
+      scroller.scrollTop = scrollTop;
     };
     update();
-    legacyThemeObserver = new parentWin.MutationObserver(update);
+    archiveThemeObserver = new parentWin.MutationObserver(update);
     const options = { attributes: true, attributeFilter: ['class', 'style'] };
-    legacyThemeObserver.observe(doc.documentElement, options);
-    legacyThemeObserver.observe(doc.body, options);
+    archiveThemeObserver.observe(doc.documentElement, options);
+    archiveThemeObserver.observe(doc.body, options);
+    const customStyle = doc.getElementById('custom-style');
+    if (customStyle) archiveThemeObserver.observe(customStyle, { childList: true, characterData: true, subtree: true });
   }
 
   function applyReaderSizeToFrame(frame) {
@@ -538,8 +547,6 @@ import { convertV1Backup, readV1Favorites } from './v1-migration.js';
     frame.title = '收藏的前端预览';
     frame.setAttribute('sandbox', 'allow-same-origin');
     if (legacyReader) frame.setAttribute('data-th-reader-size-frame', '');
-    const themedPreview = container.hasAttribute('data-th-reader-theme-frame');
-    if (themedPreview) frame.setAttribute('data-th-reader-theme-frame', '');
     frame.style.cssText = 'display:block;width:100%;border:0;height:1px;';
     const parsed = new Promise(resolve => {
       const deadline = Date.now() + 5000;
@@ -558,12 +565,11 @@ import { convertV1Backup, readV1Favorites } from './v1-migration.js';
     frameLoads.set(frame, parsed.then(async frameDoc => {
       if (!frameDoc) return;
       if (legacyReader) applyReaderSizeToFrame(frame);
-      if (legacyReader || themedPreview) syncLegacyArchiveTheme(frame, parentWin.getComputedStyle(doc.body));
-      if (themedPreview) {
-        const baseStyle = frameDoc.createElement('style');
-        baseStyle.textContent = ':where(body){color:var(--SmartThemeBodyColor,inherit);font-family:var(--mainFontFamily,inherit)}';
-        frameDoc.head.prepend(baseStyle);
-      }
+      const baseStyle = frameDoc.createElement('style');
+      baseStyle.setAttribute('data-th-archive-theme', '');
+      baseStyle.textContent = ARCHIVE_FRAME_THEME_STYLE;
+      frameDoc.head.prepend(baseStyle);
+      syncArchiveFrameTheme(frame, parentWin.getComputedStyle(doc.body));
       fitFavoriteFrame(frame);
       frameDoc.addEventListener('toggle', () => refitFavoriteFrameAfterToggle(frame), true);
       if (frameDoc.readyState !== 'complete') {
@@ -588,15 +594,13 @@ import { convertV1Backup, readV1Favorites } from './v1-migration.js';
     style.overflowWrap = 'anywhere';
     // TT's dialogue markup already contains the literal quotation marks.
     style.quotes = 'none';
-    style.fontFamily = `var(--mainFontFamily, ${computed.fontFamily})`;
-    style.fontSize = `calc(${computed.fontSize} * var(--th-reading-scale, 1))`;
-    style.color = `var(--SmartThemeBodyColor, ${computed.color})`;
     const lineHeight = parseFloat(computed.lineHeight) / parseFloat(computed.fontSize);
     if (Number.isFinite(lineHeight)) style.lineHeight = String(lineHeight);
 
     const marker = doc.createElement('div');
     const messageId = Number.isInteger(favorite.messageId) ? favorite.messageId : '';
-    const html = `<html><head><style>${LEGACY_PROSE_STYLE}</style>${styles.map(node => node.outerHTML).join('')}</head><body style="${escapeHtml(style.cssText)}"><div id="chat"><div class="mes" mesid="${messageId}"><div class="mes_block"><div class="mes_text">${template.innerHTML}</div></div></div></div></body></html>`;
+    const readingSize = `:where(body){font-size:calc(var(--th-archive-font-size, ${computed.fontSize}) * var(--th-reading-scale, 1))}`;
+    const html = `<html><head><style>${LEGACY_PROSE_STYLE}${readingSize}</style>${styles.map(node => node.outerHTML).join('')}</head><body style="${escapeHtml(style.cssText)}"><div id="chat"><div class="mes" mesid="${messageId}" is_user="${favorite.role === 'user'}" is_system="${favorite.role === 'system'}"><div class="mes_block"><div class="mes_text">${template.innerHTML}</div></div></div></div></body></html>`;
     saveFrameSource(marker, html);
     target.replaceChildren(marker);
     mountFavoriteFrame(marker, true);
@@ -1185,8 +1189,8 @@ import { convertV1Backup, readV1Favorites } from './v1-migration.js';
   let elements = null;
 
   function cleanupElements() {
-    legacyThemeObserver?.disconnect();
-    legacyThemeObserver = null;
+    archiveThemeObserver?.disconnect();
+    archiveThemeObserver = null;
     const panel = doc.getElementById(PANEL_ID);
     if (panel) panel.remove();
     doc.getElementById(PANEL_BACKDROP_ID)?.remove();
@@ -2051,7 +2055,7 @@ textarea[data-th-reading-font-css] {
 .th-modal-message {
   font-size: calc(1.14em * var(--th-reading-scale, 1));
   line-height: 1.9;
-  color: var(--SmartThemeBodyColor, var(--text-color-high, #f5f6ff));
+  color: var(--th-archive-foreground, var(--SmartThemeBodyColor, var(--text-color-high, #f5f6ff)));
   margin: 0 auto 40px;
   text-align: left;
   max-width: 90%;
@@ -2770,7 +2774,6 @@ textarea[data-th-reading-font-css] {
     const documentStart = /^\s*<(?:!doctype\s+html\b|html\b)/i;
     function createPreview(source) {
       const marker = doc.createElement('div');
-      marker.setAttribute('data-th-reader-theme-frame', '');
       saveFrameSource(marker, source);
       return marker;
     }
@@ -4077,8 +4080,8 @@ textarea[data-th-reading-font-css] {
 
   function closeReadingModal() {
     state.readingRequest++;
-    legacyThemeObserver?.disconnect();
-    legacyThemeObserver = null;
+    archiveThemeObserver?.disconnect();
+    archiveThemeObserver = null;
     doc.getElementById(MODAL_ID)?.classList.remove('th-modal-visible');
     state.modalVisible = false;
   }
@@ -4253,7 +4256,7 @@ textarea[data-th-reading-font-css] {
     const bodyLoaded = ensureVisibleFavoriteBody(message, fav).then(() => {
       if (body.isConnected && state.modalVisible) {
         applyArchiveProseTheme(message);
-        watchLegacyArchiveTheme(message);
+        watchArchiveTheme(message, fav);
         applyReadingFont(body);
       }
     });
