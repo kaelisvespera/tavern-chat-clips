@@ -1,9 +1,11 @@
 // 原脚本：千秋梦。经授权移植到 TauriTavern。
 import { css } from '/lib.js';
 import { download } from '/scripts/utils.js';
-import { restoreArchiveContrast } from './archive-contrast.js';
+import { applyArchiveProseTheme, LEGACY_PROSE_STYLE, markArchiveFormatting, opaqueThemeColor, READER_PROSE, syncLegacyArchiveTheme } from './archive-theme.js';
 import { createTavernChatHelper, installChatSearchEntrypoints } from './tt-entry.js';
 import { freezeRenderedAppearance } from './rendered-appearance.js';
+import { openReaderRegexDialog } from './reader-regex-dialog.js';
+import { applyReaderRegex, captureReaderRules, formatReaderMarkdown, makeReaderRuleSet, normalizeReaderRules, parseReaderRegexFile, READER_REGEX_SET_PREFIX, READER_REGEX_UPLOADS_ID } from './reader-regex.js';
 import { loadReadingFontFaces, parseReadingFontCss, selectReadingFontFaces } from './reading-font-css.js';
 import { convertV1Backup, readV1Favorites } from './v1-migration.js';
 
@@ -40,12 +42,6 @@ import { convertV1Backup, readV1Favorites } from './v1-migration.js';
   const READER_SIZE_FRAME = '[data-th-reader-size-frame]';
   const READING_FONT_STYLE_ID = 'th-chat-search-reader-font-faces';
   const READING_FONT_KEY = 'th-chat-search-reading-font-css';
-  const DEFAULT_READING_FONT_CSS = `@import url("https://fontsapi.zeoseven.com/2/main/result.css");
-
-body {
-    font-family: "LXGW ZhenKai GB";
-    font-weight: normal;
-}`;
   const READING_FONT_EXCLUDED = 'pre, code, kbd, samp, svg, math, style, script, .fa, .fa-solid, .fa-regular, .fa-brands';
   const originalReadingFonts = new WeakMap();
   const readingFontTasks = new WeakMap();
@@ -66,6 +62,10 @@ body {
 
   let db = null;
   let readingFont = null;
+  let legacyThemeObserver = null;
+  let uploadedReaderRules = [];
+  const readerHtmlCache = new Map();
+  const readerRuleSetCache = new Map();
 
   function popupContent(message) {
     const content = doc.createElement('div');
@@ -103,9 +103,9 @@ body {
   function getReadingFontCss() {
     if (readingFont) return readingFont.source;
     try {
-      return parentWin.localStorage.getItem(READING_FONT_KEY) ?? DEFAULT_READING_FONT_CSS;
+      return parentWin.localStorage.getItem(READING_FONT_KEY) ?? '';
     } catch {
-      return DEFAULT_READING_FONT_CSS;
+      return '';
     }
   }
 
@@ -158,7 +158,10 @@ body {
   }
 
   function updateReadingFontDeclarations(root, declarations) {
-    for (const element of [root, ...root.querySelectorAll('*')]) {
+    const text = root.matches('.th-modal-body')
+      ? root.querySelectorAll(`${READER_PROSE}, .th-modal-title, .th-modal-subtitle, .th-modal-meta`)
+      : [root];
+    for (const element of text) {
       if (!element.style || element.closest(READING_FONT_EXCLUDED)) continue;
       const originals = originalReadingFonts.get(element);
       if (originals) {
@@ -179,21 +182,17 @@ body {
       try {
         preference = setReadingFont(getReadingFontCss());
       } catch {
-        preference = setReadingFont(DEFAULT_READING_FONT_CSS);
+        preference = setReadingFont('');
       }
     }
     const task = apply();
     readingFontTasks.set(body, task);
 
     async function apply() {
-      const frameSelector = `${FRAME_MARKER} > iframe`;
-      const frames = Array.from(body.querySelectorAll(frameSelector));
+      const frames = Array.from(body.querySelectorAll(READER_SIZE_FRAME));
       const [faces] = await Promise.all([preference.faces, ...frames.map(frame => frameLoads.get(frame))]);
       if (!body.isConnected || readingFont !== preference) return;
-      for (const frame of frames) {
-        frames.push(...(frame.contentDocument?.querySelectorAll(frameSelector) ?? []));
-      }
-      const roots = [body, ...frames.map(frame => frame.contentDocument?.body).filter(Boolean)];
+      const roots = [body, ...frames.map(frame => frame.contentDocument?.querySelector('.mes_text')).filter(Boolean)];
       // The screenshot library embeds all registered subsets, so register only those this article uses.
       const articleFaces = selectReadingFontFaces(faces, `${roots.map(root => root.textContent).join('')}{{user}}`, css);
       for (const root of roots) {
@@ -504,13 +503,24 @@ body {
     if (scroller) scroller.scrollTop = scrollTop;
   }
 
-  function keepTransparentPreviewReadable(frame) {
-    const body = frame.contentDocument?.body;
-    if (body) restoreArchiveContrast(body, archiveBackdrop());
-  }
+  function watchLegacyArchiveTheme(message) {
+    legacyThemeObserver?.disconnect();
+    legacyThemeObserver = null;
+    const frames = Array.from(message.querySelectorAll('iframe'));
+    for (const frame of frames) frames.push(...(frame.contentDocument?.querySelectorAll('iframe') ?? []));
+    const themed = frames.filter(frame => frame.matches(READER_SIZE_FRAME) || frame.hasAttribute('data-th-reader-theme-frame'));
+    if (!themed.length) return;
 
-  function archiveBackdrop() {
-    return parentWin.getComputedStyle(doc.body).getPropertyValue('--SmartThemeBlurTintColor').trim();
+    const update = () => {
+      const style = parentWin.getComputedStyle(doc.body);
+      for (const frame of themed) syncLegacyArchiveTheme(frame, style);
+      for (const frame of themed.toReversed()) refitFavoriteFrameAfterToggle(frame);
+    };
+    update();
+    legacyThemeObserver = new parentWin.MutationObserver(update);
+    const options = { attributes: true, attributeFilter: ['class', 'style'] };
+    legacyThemeObserver.observe(doc.documentElement, options);
+    legacyThemeObserver.observe(doc.body, options);
   }
 
   function applyReaderSizeToFrame(frame) {
@@ -528,6 +538,8 @@ body {
     frame.title = '收藏的前端预览';
     frame.setAttribute('sandbox', 'allow-same-origin');
     if (legacyReader) frame.setAttribute('data-th-reader-size-frame', '');
+    const themedPreview = container.hasAttribute('data-th-reader-theme-frame');
+    if (themedPreview) frame.setAttribute('data-th-reader-theme-frame', '');
     frame.style.cssText = 'display:block;width:100%;border:0;height:1px;';
     const parsed = new Promise(resolve => {
       const deadline = Date.now() + 5000;
@@ -546,9 +558,14 @@ body {
     frameLoads.set(frame, parsed.then(async frameDoc => {
       if (!frameDoc) return;
       if (legacyReader) applyReaderSizeToFrame(frame);
+      if (legacyReader || themedPreview) syncLegacyArchiveTheme(frame, parentWin.getComputedStyle(doc.body));
+      if (themedPreview) {
+        const baseStyle = frameDoc.createElement('style');
+        baseStyle.textContent = ':where(body){color:var(--SmartThemeBodyColor,inherit);font-family:var(--mainFontFamily,inherit)}';
+        frameDoc.head.prepend(baseStyle);
+      }
       fitFavoriteFrame(frame);
       frameDoc.addEventListener('toggle', () => refitFavoriteFrameAfterToggle(frame), true);
-      keepTransparentPreviewReadable(frame);
       if (frameDoc.readyState !== 'complete') {
         frame.addEventListener('load', () => refitFavoriteFrameAfterToggle(frame), { once: true });
       }
@@ -571,15 +588,15 @@ body {
     style.overflowWrap = 'anywhere';
     // TT's dialogue markup already contains the literal quotation marks.
     style.quotes = 'none';
-    style.fontFamily = computed.fontFamily;
+    style.fontFamily = `var(--mainFontFamily, ${computed.fontFamily})`;
     style.fontSize = `calc(${computed.fontSize} * var(--th-reading-scale, 1))`;
-    style.color = computed.color;
+    style.color = `var(--SmartThemeBodyColor, ${computed.color})`;
     const lineHeight = parseFloat(computed.lineHeight) / parseFloat(computed.fontSize);
     if (Number.isFinite(lineHeight)) style.lineHeight = String(lineHeight);
 
     const marker = doc.createElement('div');
     const messageId = Number.isInteger(favorite.messageId) ? favorite.messageId : '';
-    const html = `<html><head><style>.mes_text pre{max-inline-size:100%;overflow-x:auto}</style>${styles.map(node => node.outerHTML).join('')}</head><body style="${escapeHtml(style.cssText)}"><div id="chat"><div class="mes" mesid="${messageId}"><div class="mes_block"><div class="mes_text">${template.innerHTML}</div></div></div></div></body></html>`;
+    const html = `<html><head><style>${LEGACY_PROSE_STYLE}</style>${styles.map(node => node.outerHTML).join('')}</head><body style="${escapeHtml(style.cssText)}"><div id="chat"><div class="mes" mesid="${messageId}"><div class="mes_block"><div class="mes_text">${template.innerHTML}</div></div></div></div></body></html>`;
     saveFrameSource(marker, html);
     target.replaceChildren(marker);
     mountFavoriteFrame(marker, true);
@@ -777,7 +794,7 @@ body {
     });
   }
 
-  async function addFavoriteDB(fav) {
+  async function addFavoriteDB(fav, regexSet = null) {
     if (!db) await initDB();
     return new Promise((resolve, reject) => {
       const tx = db.transaction([STORE_NAME, PAYLOAD_STORE_NAME], 'readwrite');
@@ -788,6 +805,7 @@ body {
 
       const request = store.add(meta);
       if (hasPayload) payloadStore.put(payload);
+      if (regexSet) rememberReaderRuleSet(payloadStore, regexSet);
       tx.oncomplete = () => resolve(request.result);
       tx.onabort = () => reject(tx.error || new Error('收藏写入已取消'));
     });
@@ -869,6 +887,64 @@ body {
       request.onsuccess = () => resolve(request.result ?? null);
       request.onerror = () => reject(request.error);
     });
+  }
+
+  function rememberReaderRuleSet(store, set) {
+    const request = store.getKey(set.uuid);
+    request.onsuccess = () => {
+      if (!request.result) store.add(set);
+    };
+  }
+
+  async function readReaderRuleSet(id) {
+    if (typeof id !== 'string' || !id.startsWith(READER_REGEX_SET_PREFIX)) return [];
+    if (!readerRuleSetCache.has(id)) {
+      if (readerRuleSetCache.size >= 16) readerRuleSetCache.delete(readerRuleSetCache.keys().next().value);
+      const pending = getFavoritePayloadByUuidDB(id).then(row => normalizeReaderRules(row?.rules ?? []));
+      readerRuleSetCache.set(id, pending);
+      pending.catch(() => readerRuleSetCache.delete(id));
+    }
+    return readerRuleSetCache.get(id);
+  }
+
+  async function importReaderRuleSets(rows) {
+    if (!Array.isArray(rows) || !rows.length) return;
+    const sets = await Promise.all(rows.map(async row => {
+      const set = await makeReaderRuleSet(normalizeReaderRules(row.rules));
+      if (!set || set.uuid !== row.uuid) throw new Error('Invalid reader regex rule set');
+      return set;
+    }));
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction([PAYLOAD_STORE_NAME], 'readwrite');
+      const store = tx.objectStore(PAYLOAD_STORE_NAME);
+      for (const set of new Map(sets.map(set => [set.uuid, set])).values()) rememberReaderRuleSet(store, set);
+      tx.oncomplete = resolve;
+      tx.onabort = () => reject(tx.error);
+    });
+    for (const set of sets) readerRuleSetCache.delete(set.uuid);
+  }
+
+  async function configureReaderRegex(fav, readingList) {
+    const context = parentWin.SillyTavern.getContext();
+    const captured = await readReaderRuleSet(fav.readerRegexSetId);
+    const result = await openReaderRegexDialog({
+      doc, context, rules: uploadedReaderRules, capturedCount: captured.length,
+      parseFile: parseReaderRegexFile,
+      async onSave(draft) {
+        const rules = normalizeReaderRules(draft);
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction([PAYLOAD_STORE_NAME], 'readwrite');
+          tx.objectStore(PAYLOAD_STORE_NAME).put({ uuid: READER_REGEX_UPLOADS_ID, rules });
+          tx.oncomplete = resolve;
+          tx.onabort = () => reject(tx.error);
+        });
+        uploadedReaderRules = rules;
+        readerHtmlCache.clear();
+      },
+    });
+    if (result === context.POPUP_RESULT.AFFIRMATIVE && state.modalVisible) {
+      void openReadingModal(fav, readingList);
+    }
   }
 
   async function deleteFavoritePayloadByUuidDB(uuid) {
@@ -1109,6 +1185,8 @@ body {
   let elements = null;
 
   function cleanupElements() {
+    legacyThemeObserver?.disconnect();
+    legacyThemeObserver = null;
     const panel = doc.getElementById(PANEL_ID);
     if (panel) panel.remove();
     doc.getElementById(PANEL_BACKDROP_ID)?.remove();
@@ -1790,7 +1868,8 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-.th-modal-toolbar [data-th-reading-font] {
+.th-modal-toolbar [data-th-reading-font],
+.th-modal-toolbar [data-th-reading-regex] {
   font-size: 13px;
 }
 
@@ -2661,6 +2740,60 @@ textarea[data-th-reading-font-css] {
     return `<div class="mes_img_container">${imgs}</div>`;
   }
 
+  async function renderedReaderMarkup(fav) {
+    const textSnapshot = fav.readerContentType === 'text';
+    const uploads = uploadedReaderRules;
+    const raw = fav.editedMessage ?? fav.message;
+    if ((!textSnapshot && !uploads.length) || typeof raw !== 'string' || !raw.trim()) return null;
+    const context = parentWin.SillyTavern.getContext();
+    const user = context.name1 ?? '';
+    const char = fav.charName ?? fav.characterName;
+    const key = fav.uuid;
+    const cached = readerHtmlCache.get(key);
+    if (cached?.raw === raw && cached.updatedAt === fav.updatedAt && cached.uploads === uploads
+      && cached.user === user && cached.char === char && cached.ruleSet === fav.readerRegexSetId
+      && cached.depth === fav.readerRegexDepth && cached.role === fav.role) return cached.html;
+
+    let transformed = raw;
+    try {
+      const captured = await readReaderRuleSet(fav.readerRegexSetId);
+      transformed = await applyReaderRegex(raw, captured, uploads, {
+        role: fav.role, depth: fav.readerRegexDepth, char, user,
+      });
+    } catch (error) {
+      logger.warn('[ChatSearch] reading regex failed:', error);
+      notifier?.warning?.('阅读正则暂无法运行，已显示保存的内容。');
+    }
+    if (!textSnapshot && transformed === raw && (fav.messageHtml || fav.editedMessageHtml)) return null;
+
+    const template = doc.createElement('template');
+    const documentStart = /^\s*<(?:!doctype\s+html\b|html\b)/i;
+    function createPreview(source) {
+      const marker = doc.createElement('div');
+      marker.setAttribute('data-th-reader-theme-frame', '');
+      saveFrameSource(marker, source);
+      return marker;
+    }
+    if (documentStart.test(transformed)) {
+      template.content.append(createPreview(transformed));
+    } else {
+      template.innerHTML = formatReaderMarkdown(transformed);
+      for (const code of template.content.querySelectorAll('pre > code')) {
+        const source = code.textContent;
+        if (documentStart.test(source) || (code.matches('.html,.htm,.language-html,.language-htm') && /<[a-z][\s\S]*>/i.test(source))) {
+          code.parentElement.replaceWith(createPreview(source));
+        }
+      }
+    }
+    const html = safeFavoriteHtml(template.innerHTML) + buildImagesContainerHtml(fav.images);
+    if (uploadedReaderRules === uploads) {
+      if (readerHtmlCache.size >= 12) readerHtmlCache.delete(readerHtmlCache.keys().next().value);
+      readerHtmlCache.set(key, { raw, updatedAt: fav.updatedAt, uploads, user, char, ruleSet: fav.readerRegexSetId,
+        depth: fav.readerRegexDepth, role: fav.role, html });
+    }
+    return html;
+  }
+
   function buildFavoriteContentHtml(fav) {
     if (fav?.messageHtml) return String(fav.messageHtml);
 
@@ -2774,8 +2907,9 @@ textarea[data-th-reading-font-css] {
     wrapper.id = EDITOR_ID;
     wrapper.className = 'th-fav-editor';
 
-    let currentHtml = buildEditableHtmlFromFavorite(fav);
-    if (!currentHtml && isFavoriteChat(fav)) {
+    const editRawText = fav.readerContentType === 'text';
+    let currentHtml = editRawText ? '' : buildEditableHtmlFromFavorite(fav);
+    if (!editRawText && !currentHtml && isFavoriteChat(fav)) {
       const renderedContent = await getRenderedMessageContent(fav.messageId);
       currentHtml = renderedContent ? String(renderedContent) : '';
     }
@@ -2801,8 +2935,10 @@ textarea[data-th-reading-font-css] {
               <input type="text" class="th-fav-editor-input th-fav-editor-subtitle-input" value="${escapeHtml(subtitleValue)}" />
             </label>
             <label class="th-fav-editor-label">
-              <span>正文（保留收藏时的前端渲染/隐藏逻辑）</span>
-              <div class="th-fav-editor-rich" contenteditable="true" spellcheck="false"></div>
+              <span>${editRawText ? '正文原文（阅读时应用正则）' : '正文'}</span>
+              ${editRawText
+                ? '<textarea class="th-fav-editor-rich" spellcheck="false"></textarea>'
+                : '<div class="th-fav-editor-rich" contenteditable="true" spellcheck="false"></div>'}
             </label>
           </div>
           <div class="th-fav-editor-actions">
@@ -2836,7 +2972,9 @@ textarea[data-th-reading-font-css] {
     cancelBtn.addEventListener('click', close);
 
     let originalStyles = '';
-    if (richInput) {
+    if (richInput && editRawText) {
+      richInput.value = fav.message ?? '';
+    } else if (richInput) {
       originalStyles = renderFavoriteMarkup(richInput, currentHtml, `#${EDITOR_ID} .th-fav-editor-rich`);
       richInput.querySelectorAll('img').forEach(img => {
         img.setAttribute('contenteditable', 'false');
@@ -2853,8 +2991,13 @@ textarea[data-th-reading-font-css] {
       fav.subtitle = newSubtitle;
       fav.updatedAt = Date.now();
 
-      fav.messageHtml = safeFavoriteHtml(originalStyles + newHtml);
-      fav.message = collapseWhitespace(stripTags(newHtml));
+      if (editRawText) {
+        fav.message = richInput.value;
+        fav.previewText = null;
+      } else {
+        fav.messageHtml = safeFavoriteHtml(originalStyles + newHtml);
+        fav.message = collapseWhitespace(stripTags(newHtml));
+      }
       delete fav.editedMessage;
       delete fav.editedMessageHtml;
       delete fav.editedAt;
@@ -2975,6 +3118,11 @@ textarea[data-th-reading-font-css] {
       exportedAt: Date.now(),
       favorites: exportedFavorites,
     };
+    if (includePayload) {
+      const ids = new Set(exportedFavorites.filter(fav => fav.readerRegexSetId && !fav.deletedAt).map(fav => fav.readerRegexSetId));
+      const sets = await Promise.all(Array.from(ids, uuid => getFavoritePayloadByUuidDB(uuid)));
+      if (sets.some(Boolean)) payload.readerRegexSets = sets.filter(Boolean);
+    }
 
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     const filename = `chat-favorites-${resolvedMode}-${stamp}.json`;
@@ -3044,6 +3192,7 @@ textarea[data-th-reading-font-css] {
         '导入策略：遇到同 uuid 冲突时，是否用导入数据覆盖本地？\n\n确定：覆盖本地\n取消：保留较新版本（推荐）',
       );
 
+      await importReaderRuleSets(parsed?.readerRegexSets);
       const result = await importFavorites(list, { overwrite });
       await reloadFavorites();
 
@@ -3408,7 +3557,11 @@ textarea[data-th-reading-font-css] {
     const characterAvatar = character?.avatar || 'unknown';
     const characterName = character?.name || message.name || '未知';
     const chatName = context?.chatMetadata?.name || context?.name2 || '未知聊天';
-    const rendered = getRenderedMessageContent(messageId);
+    const capturedRules = captureReaderRules();
+    let readerRegexDepth = 0;
+    for (let index = messageId + 1; index < (context?.chat?.length ?? 0); index++) {
+      if (!context.chat[index]?.is_system) readerRegexDepth++;
+    }
     const imgSelector = `#chat .mes[mesid="${messageId}"] .mes_img_container img`;
     const messageImages = Array.from(doc.querySelectorAll(imgSelector), img => ({
       src: img.currentSrc || img.src,
@@ -3420,7 +3573,7 @@ textarea[data-th-reading-font-css] {
     if (title === null) return;
     const subtitle = await askText('选填：输入消息金句或关键台词');
     if (subtitle === null) return;
-    const [renderedContent, images] = await Promise.all([rendered, extractImagesData(messageImages)]);
+    const [regexSet, images] = await Promise.all([makeReaderRuleSet(capturedRules), extractImagesData(messageImages)]);
 
     const now = Date.now();
     const fav = {
@@ -3434,7 +3587,9 @@ textarea[data-th-reading-font-css] {
       title: title.trim() || `消息 #${messageId}`,
       subtitle: subtitle.trim() || '',
       message: message.message,
-      messageHtml: renderedContent || escapeHtml(message.message).replace(/\r\n|\n|\r/g, '<br>'),
+      readerContentType: 'text',
+      readerRegexSetId: regexSet?.uuid ?? null,
+      readerRegexDepth,
       role: message.role,
       charName: message.name || '未知',
       chatName: chatName,
@@ -3444,7 +3599,8 @@ textarea[data-th-reading-font-css] {
       deletedAt: null,
     };
 
-    await addFavoriteDB(fav);
+    await addFavoriteDB(fav, regexSet);
+    if (regexSet) readerRuleSetCache.delete(regexSet.uuid);
     await reloadFavorites();
 
     if (notifier?.success) notifier.success('已添加到收藏');
@@ -3589,6 +3745,7 @@ textarea[data-th-reading-font-css] {
 
       const snapshot = mesText.cloneNode(true);
       if (freeze) {
+        markArchiveFormatting(mesText, snapshot);
         freezeRenderedAppearance(mesText, snapshot);
         snapshot.classList.remove('mes_text');
       }
@@ -3835,17 +3992,8 @@ textarea[data-th-reading-font-css] {
       orderedFrames.length = 0;
       collectFrames(topFrames);
 
-      // 获取 SmartThemeBlurTintColor 并去掉透明度
-      let themeBg = window.getComputedStyle(doc.body).getPropertyValue('--SmartThemeBlurTintColor').trim();
-
-      // 如果变量未定义，尝试从 content 获取背景色
-      if (!themeBg) {
-        themeBg = window.getComputedStyle(content).backgroundColor;
-      }
-
-      // 提取 RGB 分量，去掉透明度
-      const rgbaMatch = themeBg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
-      const opaqueBg = rgbaMatch ? `rgb(${rgbaMatch[1]}, ${rgbaMatch[2]}, ${rgbaMatch[3]})` : '#12131b';
+      const themeBg = parentWin.getComputedStyle(doc.body).getPropertyValue('--SmartThemeBlurTintColor').trim();
+      const opaqueBg = opaqueThemeColor(doc, themeBg || parentWin.getComputedStyle(content).backgroundColor);
 
       // 使用更可靠的移动端检测：结合屏幕宽度和触摸设备检测
       const isMobile = window.innerWidth <= 768 && ('ontouchstart' in window || navigator.maxTouchPoints > 0);
@@ -3886,8 +4034,8 @@ textarea[data-th-reading-font-css] {
           options.height = page.height;
           options.onCloneNode = clone => clone.style.setProperty('height', `${height}px`, 'important');
         }
-        const image = await screenshotLib.domToPng(content, options);
-        const blob = await (await parentWin.fetch(image)).blob();
+        const blob = await screenshotLib.domToBlob(content, { ...options, type: 'image/png' });
+        if (!blob) throw new Error('Unable to encode PNG');
         const pageNumber = String(index + 1).padStart(Math.max(2, String(pages.length).length), '0');
         const fileName = pages.length > 1 ? `${basename}-${pageNumber}.png` : `${basename}.png`;
         const result = await download(blob, fileName, 'image/png', { throwOnFailure: true });
@@ -3929,6 +4077,8 @@ textarea[data-th-reading-font-css] {
 
   function closeReadingModal() {
     state.readingRequest++;
+    legacyThemeObserver?.disconnect();
+    legacyThemeObserver = null;
     doc.getElementById(MODAL_ID)?.classList.remove('th-modal-visible');
     state.modalVisible = false;
   }
@@ -3959,8 +4109,9 @@ textarea[data-th-reading-font-css] {
 
     const subtitleHtml = fav.subtitle ? `<div class="th-modal-subtitle">${escapeHtml(fav.subtitle)}</div>` : '';
 
-    let messageContent = buildFavoriteContentHtml(fav);
-    if (!messageContent && isFavoriteChat(fav)) {
+    const readerHtml = await renderedReaderMarkup(fav);
+    let messageContent = readerHtml ?? buildFavoriteContentHtml(fav);
+    if (!messageContent && readerHtml == null && fav.readerContentType !== 'text' && isFavoriteChat(fav)) {
       const renderedContent = await getRenderedMessageContent(fav.messageId);
       messageContent = renderedContent || fav.message || '';
     }
@@ -3978,7 +4129,7 @@ textarea[data-th-reading-font-css] {
       }
     }
 
-    messageContent = await restoreFavoritePresentation(fav, messageContent);
+    if (readerHtml == null) messageContent = await restoreFavoritePresentation(fav, messageContent);
     if (request !== state.readingRequest || !modal.isConnected) return;
 
     const prevBtnHtml = `
@@ -4005,6 +4156,7 @@ textarea[data-th-reading-font-css] {
               <button type="button" data-th-reading-step="1" aria-label="放大字号" title="放大字号">+</button>
             </div>
             <button type="button" data-th-reading-font aria-label="阅读字体" title="阅读字体">字体</button>
+            <button type="button" data-th-reading-regex aria-label="阅读正则" title="阅读正则">正则</button>
           </div>
           <div class="th-modal-toolbar-actions" role="group" aria-label="收藏阅读操作">
             <button type="button" class="th-modal-load" aria-label="定位到原消息" title="定位到原消息">
@@ -4037,6 +4189,7 @@ textarea[data-th-reading-font-css] {
     renderFavoriteMarkup(message, messageContent, `#${MODAL_ID} .th-modal-message`, fav);
     attachReadingSize(modal);
     modal.querySelector('[data-th-reading-font]').addEventListener('click', () => void openReadingFontDialog());
+    modal.querySelector('[data-th-reading-regex]').addEventListener('click', () => void configureReaderRegex(fav, readingList));
 
     const closeBtn = modal.querySelector('.th-modal-close');
     const exportBtn = modal.querySelector('.th-modal-export');
@@ -4099,7 +4252,8 @@ textarea[data-th-reading-font-css] {
     const body = modal.querySelector('.th-modal-body');
     const bodyLoaded = ensureVisibleFavoriteBody(message, fav).then(() => {
       if (body.isConnected && state.modalVisible) {
-        restoreArchiveContrast(message, archiveBackdrop());
+        applyArchiveProseTheme(message);
+        watchLegacyArchiveTheme(message);
         applyReadingFont(body);
       }
     });
@@ -4770,6 +4924,12 @@ textarea[data-th-reading-font-css] {
     state.helper = createTavernChatHelper(() => parentWin.SillyTavern.getContext());
     await initDB();
     try {
+      const saved = await getFavoritePayloadByUuidDB(READER_REGEX_UPLOADS_ID);
+      uploadedReaderRules = normalizeReaderRules(saved?.rules ?? []);
+    } catch (error) {
+      logger.warn('[ChatSearch] failed to load reader regex:', error);
+    }
+    try {
       const favorites = await readV1Favorites();
       await importFavorites(favorites, { keepExisting: true });
     } catch (error) {
@@ -4819,7 +4979,7 @@ textarea[data-th-reading-font-css] {
         switchMode('gallery');
         openPanel();
       },
-      version: '1.2.6',
+      version: '1.2.7',
     };
   }
 
