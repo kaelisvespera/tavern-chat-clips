@@ -1,6 +1,7 @@
 // 原脚本：千秋梦。经授权移植到 TauriTavern。
 import { css } from '/lib.js';
 import { download } from '/scripts/utils.js';
+import { restoreArchiveContrast } from './archive-contrast.js';
 import { createTavernChatHelper, installChatSearchEntrypoints } from './tt-entry.js';
 import { freezeRenderedAppearance } from './rendered-appearance.js';
 import { loadReadingFontFaces, parseReadingFontCss, selectReadingFontFaces } from './reading-font-css.js';
@@ -213,10 +214,23 @@ body {
     const smaller = modal.querySelector('[data-th-reading-step="-1"]');
     const larger = modal.querySelector('[data-th-reading-step="1"]');
     const reset = modal.querySelector('[data-th-reading-reset]');
+    const message = modal.querySelector('.th-modal-message');
+    const readerSize = Number.parseFloat(parentWin.getComputedStyle(message).fontSize);
+    const savedSizes = new Map();
+    for (const snapshot of message.querySelectorAll(FROZEN_APPEARANCE)) {
+      // Frozen snapshots retain the capture theme's pixel base. Keep relative sizes within each snapshot.
+      const size = /^calc\(\s*([\d.]+)px\s*\*\s*var\(--th-reading-scale,\s*1\)\s*\)$/.exec(snapshot.style.fontSize);
+      const pixels = Number(size?.[1]);
+      if (readerSize > 0 && pixels > 0) savedSizes.set(snapshot, pixels);
+    }
 
     function applySize() {
       const size = state.readingSize;
-      content.style.setProperty('--th-reading-scale', String(size / 100));
+      const scale = size / 100;
+      content.style.setProperty('--th-reading-scale', String(scale));
+      for (const [snapshot, pixels] of savedSizes) {
+        snapshot.style.setProperty('--th-reading-scale', String(scale * readerSize / pixels));
+      }
       smaller.disabled = size <= READING_SIZE_MIN;
       larger.disabled = size >= READING_SIZE_MAX;
       reset.textContent = `${size}%`;
@@ -490,31 +504,13 @@ body {
     if (scroller) scroller.scrollTop = scrollTop;
   }
 
-  function colorLuminance(value) {
-    const rgb = /^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/i.exec(value);
-    const hex = /^#([\da-f]{2})([\da-f]{2})([\da-f]{2})$/i.exec(value);
-    if (!rgb && !hex) return null;
-    const channels = (rgb ? rgb.slice(1).map(Number) : hex.slice(1).map(part => parseInt(part, 16)))
-      .map(channel => channel / 255)
-      .map(channel => channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4);
-    return channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722;
+  function keepTransparentPreviewReadable(frame) {
+    const body = frame.contentDocument?.body;
+    if (body) restoreArchiveContrast(body, archiveBackdrop());
   }
 
-  function keepTransparentPreviewReadable(frame) {
-    const view = frame.contentWindow;
-    const frameDoc = frame.contentDocument;
-    if (!view || !frameDoc?.body) return;
-    const root = view.getComputedStyle(frameDoc.documentElement);
-    const body = view.getComputedStyle(frameDoc.body);
-    const transparent = style => style.backgroundColor === 'rgba(0, 0, 0, 0)' && style.backgroundImage === 'none';
-    if (!transparent(root) || !transparent(body)) return;
-
-    const foreground = colorLuminance(body.color);
-    if (foreground == null) return;
-    const host = parentWin.getComputedStyle(doc.body).getPropertyValue('--SmartThemeBlurTintColor').trim();
-    const backdrop = colorLuminance(host) ?? colorLuminance('rgb(18, 19, 27)');
-    const contrast = (Math.max(foreground, backdrop) + 0.05) / (Math.min(foreground, backdrop) + 0.05);
-    if (contrast < 4.5) frameDoc.body.style.backgroundColor = foreground <= 0.179 ? '#fff' : '#000';
+  function archiveBackdrop() {
+    return parentWin.getComputedStyle(doc.body).getPropertyValue('--SmartThemeBlurTintColor').trim();
   }
 
   function applyReaderSizeToFrame(frame) {
@@ -552,13 +548,9 @@ body {
       if (legacyReader) applyReaderSizeToFrame(frame);
       fitFavoriteFrame(frame);
       frameDoc.addEventListener('toggle', () => refitFavoriteFrameAfterToggle(frame), true);
-      if (frameDoc.readyState === 'complete') {
-        keepTransparentPreviewReadable(frame);
-      } else {
-        frame.addEventListener('load', () => {
-          keepTransparentPreviewReadable(frame);
-          refitFavoriteFrameAfterToggle(frame);
-        }, { once: true });
+      keepTransparentPreviewReadable(frame);
+      if (frameDoc.readyState !== 'complete') {
+        frame.addEventListener('load', () => refitFavoriteFrameAfterToggle(frame), { once: true });
       }
       const nested = Array.from(frameDoc.body.querySelectorAll(FRAME_MARKER), marker => mountFavoriteFrame(marker));
       if (nested.length) {
@@ -4106,7 +4098,10 @@ textarea[data-th-reading-font-css] {
     processModalImages(modal, fav.images);
     const body = modal.querySelector('.th-modal-body');
     const bodyLoaded = ensureVisibleFavoriteBody(message, fav).then(() => {
-      if (body.isConnected && state.modalVisible) applyReadingFont(body);
+      if (body.isConnected && state.modalVisible) {
+        restoreArchiveContrast(message, archiveBackdrop());
+        applyReadingFont(body);
+      }
     });
     favoriteBodyLoads.set(body, bodyLoaded);
   }
@@ -4824,7 +4819,7 @@ textarea[data-th-reading-font-css] {
         switchMode('gallery');
         openPanel();
       },
-      version: '1.2.5',
+      version: '1.2.6',
     };
   }
 
