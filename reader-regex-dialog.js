@@ -1,4 +1,4 @@
-import { normalizeReaderRules } from './reader-regex.js';
+import { excludeOverriddenReaderRules, normalizeReaderRules } from './reader-regex.js';
 
 export async function openReaderRegexDialog({ doc, context, capturedRules, initialRules, parseFile, onApply }) {
     const drafts = {
@@ -11,7 +11,9 @@ export async function openReaderRegexDialog({ doc, context, capturedRules, initi
     let importing = false;
     let editing = null;
     const rowErrors = new Map();
-    const rowButtons = new Map();
+    const editButtons = new Map();
+    const handleSelector = '[data-th-reader-regex-drag]';
+    let sortable;
     const describeRule = rule => rule.scriptName || rule.name || '未命名正则';
     const groupKey = rule => `group:${rule.group || ''}`;
 
@@ -40,7 +42,7 @@ export async function openReaderRegexDialog({ doc, context, capturedRules, initi
     scopes.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;';
     const scopesByKey = new Map([
         ['capturedRules', '本条收藏'],
-        ['uploadedRules', '阅读规则'],
+        ['uploadedRules', '共享正则'],
     ].map(([key, title]) => {
         const button = action(title);
         button.style.minHeight = '36px';
@@ -55,9 +57,15 @@ export async function openReaderRegexDialog({ doc, context, capturedRules, initi
     choose.autofocus = true;
     const create = action('新建正则');
     create.style.minHeight = '36px';
+    const moveVisible = action('全部移到共享');
+    moveVisible.style.minHeight = '36px';
+    moveVisible.setAttribute('data-th-reader-regex-move-visible', '');
+    moveVisible.addEventListener('click', () => {
+        moveToShared(draft.filter(rule => filter.value === 'all' || groupKey(rule) === filter.value));
+    });
     const addActions = doc.createElement('div');
     addActions.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;';
-    addActions.append(choose, create);
+    addActions.append(choose, create, moveVisible);
     const fileInput = doc.createElement('input');
     fileInput.type = 'file';
     fileInput.accept = '.json,application/json';
@@ -79,6 +87,17 @@ export async function openReaderRegexDialog({ doc, context, capturedRules, initi
 
     const empty = doc.createElement('p');
     empty.style.margin = '0';
+    const dragStyle = doc.createElement('style');
+    dragStyle.textContent = `
+        .th-reader-regex-dialog [hidden] { display:none !important; }
+        .th-reader-regex-dialog [data-th-reader-regex-drag] { cursor:grab; touch-action:none; user-select:none; }
+        .th-reader-regex-dialog .ui-sortable-helper [data-th-reader-regex-drag] { cursor:grabbing; }
+        .th-reader-regex-dialog .th-reader-regex-placeholder {
+            visibility:visible !important;
+            outline:1px dashed var(--SmartThemeQuoteColor,currentColor);
+            outline-offset:-2px;
+        }
+    `;
     const list = doc.createElement('ol');
     list.setAttribute('aria-label', '正则应用顺序');
     list.style.cssText = 'margin:0;padding-inline-start:1.5em;max-height:min(38vh,18rem);overflow:auto;overscroll-behavior:contain;';
@@ -146,9 +165,17 @@ export async function openReaderRegexDialog({ doc, context, capturedRules, initi
         editor.style.display = 'none';
         library.style.display = 'grid';
         updateList();
-        (rowButtons.get(rule)?.edit ?? filter).focus();
+        (editButtons.get(rule) ?? filter).focus();
     });
-    editor.append(enabledLabel, editorError, done);
+    const moveOne = action('移到共享');
+    moveOne.setAttribute('data-th-reader-regex-move', '');
+    moveOne.addEventListener('click', () => {
+        if (editing) moveToShared([editing]);
+    });
+    const editActions = doc.createElement('div');
+    editActions.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;';
+    editActions.append(done, moveOne);
+    editor.append(enabledLabel, editorError, editActions);
 
     function clearEditorError() {
         editorError.textContent = '';
@@ -158,6 +185,7 @@ export async function openReaderRegexDialog({ doc, context, capturedRules, initi
 
     function openEditor(rule) {
         editing = rule;
+        moveOne.hidden = scope !== 'capturedRules';
         library.style.display = 'none';
         editor.style.cssText = 'display:grid;gap:8px;min-width:0;';
         clearEditorError();
@@ -200,12 +228,41 @@ export async function openReaderRegexDialog({ doc, context, capturedRules, initi
         updateList(filters.get(scope) ?? 'all');
     }
 
+    function moveToShared(rules) {
+        if (scope !== 'capturedRules' || !rules.length) return;
+        const moving = new Set(rules);
+        const shared = excludeOverriddenReaderRules(drafts.uploadedRules, rules);
+        const replaced = drafts.uploadedRules.length - shared.length;
+        drafts.capturedRules = draft.filter(rule => !moving.has(rule));
+        drafts.uploadedRules = shared.concat(rules);
+        const group = groupKey(rules[0]);
+        filters.set('uploadedRules', rules.every(rule => groupKey(rule) === group) ? group : 'all');
+        selectScope('uploadedRules');
+        status.textContent = `已移入 ${rules.length} 条，点击「应用」保存。`
+            + (replaced ? `其中 ${replaced} 条替换了已有的同一规则。` : '');
+        editButtons.get(rules[0])?.focus();
+    }
+
+    function commitOrder(moved) {
+        const rows = Array.from(list.children);
+        const originalSlots = rows.map(row => row.value - 1);
+        const ordered = originalSlots.map(index => draft[index]);
+        // A group filter exposes only some slots in the full execution order.
+        originalSlots.sort((left, right) => left - right);
+        rows.forEach((row, index) => {
+            const slot = originalSlots[index];
+            draft[slot] = ordered[index];
+            row.value = slot + 1;
+        });
+        status.textContent = `${describeRule(draft[moved.value - 1])}已移到第 ${moved.value} 条。`;
+    }
+
     function updateList(selected = filter.value) {
         updateScopeButtons();
         description.textContent = scope === 'capturedRules'
-            ? '这些规则按列表顺序用于本条收藏的阅览和截图。'
-            : '这些规则按列表顺序用于所有收藏的阅览和截图。';
-        empty.textContent = scope === 'capturedRules' ? '本条收藏暂无正则。' : '暂无共享阅读规则。';
+            ? '只用于本条收藏。按住规则左侧的手柄可调整执行顺序。'
+            : '用于所有收藏的阅览和截图。按住规则左侧的手柄可调整执行顺序。';
+        empty.textContent = scope === 'capturedRules' ? '本条收藏暂无正则。' : '暂无共享正则，可从「本条收藏」移入。';
         const groups = new Map(draft.map(rule => [groupKey(rule), rule.group || '未分组']));
         const options = [['all', '全部分组'], ...groups].map(([value, label]) => {
             const option = doc.createElement('option');
@@ -220,45 +277,55 @@ export async function openReaderRegexDialog({ doc, context, capturedRules, initi
             .filter(index => filter.value === 'all' || groupKey(draft[index]) === filter.value);
         list.hidden = draft.length === 0;
         empty.hidden = draft.length > 0;
-        rowButtons.clear();
-        list.replaceChildren(...positions.map((index, visibleIndex) => {
+        moveVisible.hidden = scope !== 'capturedRules' || !positions.length;
+        const moveLabel = filter.value === 'all' ? '全部移到共享' : '本组移到共享';
+        moveVisible.textContent = moveLabel;
+        moveVisible.setAttribute('aria-label', moveLabel);
+        moveVisible.title = moveLabel;
+        editButtons.clear();
+        list.replaceChildren(...positions.map(index => {
             const rule = draft[index];
             const item = doc.createElement('li');
             item.value = index + 1;
             item.style.cssText = 'padding:4px 0;';
             const row = doc.createElement('div');
-            row.style.cssText = 'display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;min-width:0;';
+            row.style.cssText = 'display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:4px 6px;min-width:0;';
             const name = doc.createElement('span');
             const ruleName = describeRule(rule);
             name.textContent = ruleName + (rule.disabled ? '（已停用）' : '') + (rule.group ? ` · ${rule.group}` : '');
-            name.style.cssText = 'flex:1 1 9em;min-width:0;overflow-wrap:anywhere;';
+            name.style.cssText = 'min-width:0;overflow-wrap:anywhere;';
             const controls = doc.createElement('div');
             controls.style.cssText = 'display:flex;flex-wrap:wrap;gap:4px;margin-inline-start:auto;';
-            const up = action('↑', `上移 ${ruleName}`);
-            const down = action('↓', `下移 ${ruleName}`);
+            const handle = action('☰', `拖动排序 ${ruleName}`);
+            handle.classList.add('drag-handle');
+            handle.style.minWidth = '40px';
+            handle.style.minHeight = '44px';
+            handle.setAttribute('data-th-reader-regex-drag', '');
+            handle.setAttribute('aria-keyshortcuts', 'ArrowUp ArrowDown');
+            handle.disabled = positions.length < 2;
+            handle.addEventListener('keydown', event => {
+                const down = event.key === 'ArrowDown';
+                if (!down && event.key !== 'ArrowUp') return;
+                event.preventDefault();
+                const sibling = down ? item.nextElementSibling : item.previousElementSibling;
+                if (!sibling) return;
+                if (down) sibling.after(item);
+                else sibling.before(item);
+                commitOrder(item);
+                handle.focus();
+            });
             const edit = action('编辑', `编辑 ${ruleName}`);
             const remove = action('移除', `移除 ${ruleName}`);
-            up.disabled = visibleIndex === 0;
-            down.disabled = visibleIndex === positions.length - 1;
-            function swap(step, key) {
-                const target = positions[visibleIndex + step];
-                [draft[index], draft[target]] = [draft[target], draft[index]];
-                updateList();
-                const buttons = rowButtons.get(rule);
-                (buttons[key].disabled ? buttons.edit : buttons[key]).focus();
-            }
-            up.addEventListener('click', () => swap(-1, 'up'));
-            down.addEventListener('click', () => swap(1, 'down'));
             edit.addEventListener('click', () => openEditor(rule));
             remove.addEventListener('click', () => {
-                draft.splice(index, 1);
+                draft.splice(item.value - 1, 1);
                 rowErrors.delete(rule);
                 status.textContent = '';
                 updateList();
                 choose.focus();
             });
-            controls.append(up, down, edit, remove);
-            row.append(name, controls);
+            controls.append(edit, remove);
+            row.append(handle, name, controls);
             item.append(row);
             if (rowErrors.has(rule)) {
                 const note = doc.createElement('div');
@@ -266,7 +333,7 @@ export async function openReaderRegexDialog({ doc, context, capturedRules, initi
                 note.style.overflowWrap = 'anywhere';
                 item.append(note);
             }
-            rowButtons.set(rule, { up, down, edit });
+            editButtons.set(rule, edit);
             return item;
         }));
     }
@@ -315,7 +382,7 @@ export async function openReaderRegexDialog({ doc, context, capturedRules, initi
     });
 
     library.append(addActions, fileInput, groupLabel, empty, list);
-    content.append(heading, scopes, description, library, editor, status, error);
+    content.append(dragStyle, heading, scopes, description, library, editor, status, error);
     updateList();
     return await context.callGenericPopup(content, context.POPUP_TYPE.CONFIRM, '', {
         label: heading,
@@ -323,6 +390,24 @@ export async function openReaderRegexDialog({ doc, context, capturedRules, initi
         cancelButton: '取消',
         leftAlign: true,
         allowVerticalScrolling: true,
+        onOpen() {
+            sortable = doc.defaultView.jQuery(list).sortable({
+                items: '> li',
+                handle: handleSelector,
+                cancel: `input, textarea, select, option, button:not(${handleSelector})`,
+                axis: 'y',
+                distance: 4,
+                tolerance: 'pointer',
+                placeholder: 'th-reader-regex-placeholder',
+                forcePlaceholderSize: true,
+                update(_event, ui) {
+                    commitOrder(ui.item[0]);
+                },
+            });
+        },
+        onClose() {
+            sortable?.sortable('destroy');
+        },
         async onClosing(popup) {
             if (popup.result !== context.POPUP_RESULT.AFFIRMATIVE) return true;
             if (importing) return false;

@@ -5,7 +5,7 @@ import { applyArchiveCardTheme, applyArchiveProseTheme, ARCHIVE_FRAME_THEME_STYL
 import { createTavernChatHelper, installChatSearchEntrypoints } from './tt-entry.js';
 import { freezeRenderedAppearance } from './rendered-appearance.js';
 import { openReaderRegexDialog } from './reader-regex-dialog.js';
-import { applyReaderRegex, captureReaderRules, formatReaderMarkdown, makeReaderRuleSet, normalizeReaderRules, parseReaderRegexFile, READER_REGEX_SET_PREFIX, READER_REGEX_UPLOADS_ID } from './reader-regex.js';
+import { applyReaderRegex, captureReaderRules, excludeOverriddenReaderRules, formatReaderMarkdown, makeReaderRuleSet, normalizeReaderRules, parseReaderRegexFile, READER_REGEX_SET_PREFIX, READER_REGEX_UPLOADS_ID } from './reader-regex.js';
 import { loadReadingFontFaces, parseReadingFontCss, selectReadingFontFaces } from './reading-font-css.js';
 import { convertV1Backup, readV1Favorites } from './v1-migration.js';
 
@@ -943,6 +943,7 @@ import { convertV1Backup, readV1Favorites } from './v1-migration.js';
   async function configureReaderRegex(fav, readingList) {
     const context = parentWin.SillyTavern.getContext();
     const captured = await readReaderRuleSet(fav.readerRegexSetId);
+    let appliedChanges = false;
     const result = await openReaderRegexDialog({
       doc, context, capturedRules: captured, initialRules: uploadedReaderRules,
       parseFile: parseReaderRegexFile,
@@ -986,10 +987,11 @@ import { convertV1Backup, readV1Favorites } from './v1-migration.js';
           uploadedReaderRules = uploadedRules;
           readerHtmlCache.clear();
         }
+        appliedChanges = true;
         return true;
       },
     });
-    if (result === context.POPUP_RESULT.AFFIRMATIVE && state.modalVisible) {
+    if (appliedChanges && result === context.POPUP_RESULT.AFFIRMATIVE && state.modalVisible) {
       void openReadingModal(fav, readingList);
     }
   }
@@ -3169,6 +3171,7 @@ textarea[data-th-reading-font-css] {
       const ids = new Set(exportedFavorites.filter(fav => fav.readerRegexSetId && !fav.deletedAt).map(fav => fav.readerRegexSetId));
       const sets = await Promise.all(Array.from(ids, uuid => getFavoritePayloadByUuidDB(uuid)));
       if (sets.some(Boolean)) payload.readerRegexSets = sets.filter(Boolean);
+      if (uploadedReaderRules.length) payload.sharedReaderRegex = uploadedReaderRules;
     }
 
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
@@ -3231,6 +3234,7 @@ textarea[data-th-reading-font-css] {
       const raw = await file.text();
       const parsed = JSON.parse(raw);
       const list = extractFavoritesFromImportPayload(parsed);
+      const shared = normalizeReaderRules(parsed?.sharedReaderRegex ?? []);
       if (!Array.isArray(list)) {
         throw new Error('Invalid import file: favorites array not found');
       }
@@ -3241,6 +3245,19 @@ textarea[data-th-reading-font-css] {
 
       await importReaderRuleSets(parsed?.readerRegexSets);
       const result = await importFavorites(list, { overwrite });
+      if (shared.length) {
+        const rules = overwrite
+          ? excludeOverriddenReaderRules(uploadedReaderRules, shared).concat(shared)
+          : uploadedReaderRules.concat(excludeOverriddenReaderRules(shared, uploadedReaderRules));
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction([PAYLOAD_STORE_NAME], 'readwrite');
+          tx.objectStore(PAYLOAD_STORE_NAME).put({ uuid: READER_REGEX_UPLOADS_ID, rules });
+          tx.oncomplete = resolve;
+          tx.onabort = () => reject(tx.error);
+        });
+        uploadedReaderRules = rules;
+        readerHtmlCache.clear();
+      }
       await reloadFavorites();
 
       if (notifier?.success) notifier.success(`导入完成：新增/更新 ${result.imported} 条，跳过 ${result.skipped} 条`);

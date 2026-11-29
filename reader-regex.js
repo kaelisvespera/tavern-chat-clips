@@ -96,14 +96,19 @@ function placementFor(role) {
   return regex_placement.AI_OUTPUT;
 }
 
+export function excludeOverriddenReaderRules(rules, overrides) {
+  if (!overrides.length) return rules;
+  const ids = new Set(overrides.map(rule => rule.id).filter(Boolean));
+  const identity = rule => JSON.stringify([rule.scriptName, rule.findRegex]);
+  // ST assigns a fresh ID when a user imports a file into its own rule list.
+  const names = new Set(overrides.map(identity));
+  return rules.filter(rule => !ids.has(rule.id) && !names.has(identity(rule)));
+}
+
 export async function applyReaderRegex(text, captured, uploaded, { role, depth, char, user }) {
   const placement = placementFor(role);
   const identity = { char, user };
-  const uploadedIds = new Set(uploaded.map(rule => rule.id).filter(Boolean));
-  const identityFor = rule => JSON.stringify([rule.scriptName, rule.findRegex]);
-  const uploadedNames = new Set(uploaded.map(identityFor));
-  // ST assigns a fresh ID when a user imports a file into its own rule list.
-  const active = captured.filter(rule => !uploadedIds.has(rule.id) && !uploadedNames.has(identityFor(rule))).concat(uploaded);
+  const active = excludeOverriddenReaderRules(captured, uploaded).concat(uploaded);
   const portable = [];
   for (const [index, rule] of active.entries()) {
     if (rule.disabled || (rule.promptOnly && !rule.markdownOnly) || !rule.placement.includes(placement)) continue;
