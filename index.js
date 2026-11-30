@@ -3,6 +3,7 @@ import { css } from '/lib.js';
 import { download } from '/scripts/utils.js';
 import { applyArchiveCardTheme, applyArchiveProseTheme, ARCHIVE_FRAME_THEME_STYLE, LEGACY_PROSE_STYLE, markArchiveFormatting, opaqueThemeColor, READER_PROSE, syncArchiveFrameTheme } from './archive-theme.js';
 import { createTavernChatHelper, installChatSearchEntrypoints } from './tt-entry.js';
+import { createPanelTheme } from './panel-theme.js';
 import { freezeRenderedAppearance } from './rendered-appearance.js';
 import { openReaderRegexDialog } from './reader-regex-dialog.js';
 import { applyReaderRegex, captureReaderRules, excludeOverriddenReaderRules, formatReaderMarkdown, makeReaderRuleSet, normalizeReaderRules, parseReaderRegexFile, READER_REGEX_SET_PREFIX, READER_REGEX_UPLOADS_ID } from './reader-regex.js';
@@ -63,6 +64,9 @@ import { convertV1Backup, readV1Favorites } from './v1-migration.js';
   let db = null;
   let readingFont = null;
   let archiveThemeObserver = null;
+  let panelThemeObserver = null;
+  let panelThemeFrame = 0;
+  let refreshPanelTheme = () => {};
   let uploadedReaderRules = [];
   const readerHtmlCache = new Map();
   const readerRuleSetCache = new Map();
@@ -1234,6 +1238,8 @@ import { convertV1Backup, readV1Favorites } from './v1-migration.js';
   let elements = null;
 
   function cleanupElements() {
+    panelThemeObserver?.disconnect();
+    if (panelThemeFrame) parentWin.cancelAnimationFrame(panelThemeFrame);
     archiveThemeObserver?.disconnect();
     archiveThemeObserver = null;
     const panel = doc.getElementById(PANEL_ID);
@@ -1287,6 +1293,24 @@ import { convertV1Backup, readV1Favorites } from './v1-migration.js';
   }
   parentWin.__thChatSearchCleanup = cleanupElements;
 
+  function watchPanelTheme() {
+    const rules = doc.getElementById(STYLE_ID).sheet.cssRules;
+    refreshPanelTheme = createPanelTheme(doc, rules[0].style);
+    const visible = () => state.modalVisible || elements?.panel.classList.contains("th-visible") || doc.getElementById(EDITOR_ID);
+    panelThemeObserver = new parentWin.MutationObserver(() => {
+      if (panelThemeFrame || !visible()) return;
+      panelThemeFrame = parentWin.requestAnimationFrame(() => {
+        panelThemeFrame = 0;
+        if (visible()) refreshPanelTheme();
+      });
+    });
+    const options = { attributes: true, attributeFilter: ["style", "class"] };
+    panelThemeObserver.observe(doc.documentElement, options);
+    panelThemeObserver.observe(doc.body, options);
+    const customStyle = doc.getElementById("custom-style");
+    if (customStyle) panelThemeObserver.observe(customStyle, { childList: true, characterData: true, subtree: true });
+  }
+
   function injectStyle() {
     if (doc.getElementById(STYLE_ID)) return;
 
@@ -1296,9 +1320,8 @@ import { convertV1Backup, readV1Favorites } from './v1-migration.js';
 :root {
   --th-panel-viewport-height: 100vh;
   /* A theme can use a nearly transparent tint with blur disabled. Keep the dialog surface opaque. */
-  --th-paper-surface: color-mix(in srgb, #faf9f6 82%, var(--ui-paper));
-  --th-panel-tint: var(--th-paper-surface, var(--SmartThemeBlurTintColor, #12131b));
-  --th-panel-surface: rgb(from var(--th-panel-tint) r g b / 1);
+  --th-panel-tint: var(--SmartThemeBlurTintColor, #12131b);
+  --th-panel-surface: var(--th-panel-auto-surface, rgb(from var(--th-panel-tint) r g b / 1));
   --th-panel-top: max(16px, calc((var(--th-panel-viewport-height) - 760px) / 2), env(safe-area-inset-top, 0px));
   --th-panel-bottom: max(16px, env(safe-area-inset-bottom, 0px));
   --th-panel-available-height: min(760px, calc(var(--th-panel-viewport-height) - var(--th-panel-top) - var(--th-panel-bottom)));
@@ -3005,6 +3028,7 @@ textarea[data-th-reading-font-css] {
     `;
 
     doc.getElementById(EDITOR_ID)?.remove();
+    refreshPanelTheme();
     doc.body.appendChild(wrapper);
 
     const backdrop = wrapper.querySelector('.th-fav-editor-backdrop');
@@ -4316,6 +4340,7 @@ textarea[data-th-reading-font-css] {
       });
     }
 
+    refreshPanelTheme();
     modal.classList.add('th-modal-visible');
     state.modalVisible = true;
     processModalImages(modal, fav.images);
@@ -4822,6 +4847,7 @@ textarea[data-th-reading-font-css] {
     if (!elements) return;
     const visible = elements.panel.classList.contains('th-visible');
     const nextState = typeof force === 'boolean' ? force : !visible;
+    if (nextState) refreshPanelTheme();
     elements.panel.classList.toggle('th-visible', nextState);
     elements.panel.classList.toggle('th-hidden', !nextState);
     setActionsPopoverVisible(false);
@@ -5031,6 +5057,7 @@ textarea[data-th-reading-font-css] {
 
     injectStyle();
     buildUI();
+    watchPanelTheme();
     attachHandlers();
     state.cleanupEntrypoints = installChatSearchEntrypoints(doc, () => openPanel(true));
     renderResults([], []);
@@ -5049,7 +5076,7 @@ textarea[data-th-reading-font-css] {
         switchMode('gallery');
         openPanel();
       },
-      version: '1.2.7',
+      version: '1.2.13',
     };
   }
 
