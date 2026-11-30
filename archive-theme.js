@@ -182,7 +182,7 @@ export function applyArchiveCardTheme(root, isFrame = false) {
 
 const ARCHIVE_THEME_TOKENS = [
   BODY, QUOTE, EMPHASIS, UNDERLINE, FONT,
-  '--SmartThemeBlurTintColor', '--SmartThemeChatTintColor', '--SmartThemeBorderColor', '--SmartThemeShadowColor',
+  '--SmartThemeBlurTintColor', '--SmartThemeChatTintColor', '--SmartThemeBorderColor',
   '--SmartThemeUserMesBlurTintColor', '--SmartThemeBotMesBlurTintColor', '--SmartThemeBlurStrength',
 ];
 

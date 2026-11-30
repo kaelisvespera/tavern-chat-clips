@@ -1296,7 +1296,8 @@ import { convertV1Backup, readV1Favorites } from './v1-migration.js';
 :root {
   --th-panel-viewport-height: 100vh;
   /* A theme can use a nearly transparent tint with blur disabled. Keep the dialog surface opaque. */
-  --th-panel-tint: var(--ui-paper, var(--SmartThemeBlurTintColor, #12131b));
+  --th-paper-surface: color-mix(in srgb, #faf9f6 82%, var(--ui-paper));
+  --th-panel-tint: var(--th-paper-surface, var(--SmartThemeBlurTintColor, #12131b));
   --th-panel-surface: rgb(from var(--th-panel-tint) r g b / 1);
   --th-panel-top: max(16px, calc((var(--th-panel-viewport-height) - 760px) / 2), env(safe-area-inset-top, 0px));
   --th-panel-bottom: max(16px, env(safe-area-inset-bottom, 0px));
@@ -1319,7 +1320,6 @@ import { convertV1Backup, readV1Favorites } from './v1-migration.js';
   --th-text-color: var(--SmartThemeBodyColor, var(--text-color-high, #f5f6ff));
   --th-muted-color: var(--SmartThemeEmColor, rgba(255, 255, 255, 0.75));
   --th-border-color: var(--SmartThemeBorderColor, rgba(129, 140, 248, 0.28));
-  --th-shadow-color: var(--SmartThemeShadowColor, rgba(0, 0, 0, 0.55));
   --th-accent-color: var(--SmartThemeQuoteColor, rgba(129, 140, 248, 1));
   --th-chip-color: color-mix(in srgb, var(--th-accent-color) 32%, transparent);
   --th-scrollbar-color: color-mix(in srgb, var(--th-accent-color) 35%, transparent);
@@ -1348,7 +1348,7 @@ import { convertV1Backup, readV1Favorites } from './v1-migration.js';
   background: var(--th-panel-tint);
   background: var(--th-panel-surface, var(--th-panel-tint));
   color: var(--th-text-color);
-  box-shadow: 0 28px 60px color-mix(in srgb, var(--th-shadow-color) 72%, transparent);
+  box-shadow: none;
   backdrop-filter: blur(var(--SmartThemeBlurStrength, 10px));
 }
 #${PANEL_ID}.th-visible {
@@ -1412,7 +1412,7 @@ import { convertV1Backup, readV1Favorites } from './v1-migration.js';
   background: var(--th-bg-color);
   background: var(--th-panel-surface, var(--th-panel-tint));
   border: 1px solid color-mix(in srgb, var(--th-border-color) 90%, transparent);
-  box-shadow: 0 18px 45px color-mix(in srgb, var(--th-shadow-color) 68%, transparent);
+  box-shadow: none;
   backdrop-filter: blur(calc(var(--SmartThemeBlurStrength, 10px) * 1.25));
   z-index: 10;
   overflow-y: auto;
@@ -1837,7 +1837,7 @@ import { convertV1Backup, readV1Favorites } from './v1-migration.js';
   border-radius: 20px;
   padding: 0;
   overflow: hidden;
-  box-shadow: 0 32px 80px color-mix(in srgb, var(--SmartThemeShadowColor, rgba(0, 0, 0, 0.7)) 85%, transparent);
+  box-shadow: none;
   backdrop-filter: blur(var(--SmartThemeBlurStrength, 12px));
   animation: th-modal-fadein 0.3s ease;
 }
@@ -2360,7 +2360,7 @@ textarea[data-th-reading-font-css] {
   border: 1px solid color-mix(in srgb, var(--SmartThemeBorderColor, rgba(129, 140, 248, 0.25)) 80%, transparent);
   border-radius: 18px;
   overflow: hidden;
-  box-shadow: 0 32px 80px color-mix(in srgb, var(--SmartThemeShadowColor, rgba(0, 0, 0, 0.7)) 85%, transparent);
+  box-shadow: none;
   backdrop-filter: blur(var(--SmartThemeBlurStrength, 12px));
   display: flex;
   flex-direction: column;
