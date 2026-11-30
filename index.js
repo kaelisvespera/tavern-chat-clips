@@ -1295,6 +1295,9 @@ import { convertV1Backup, readV1Favorites } from './v1-migration.js';
     style.textContent = `
 :root {
   --th-panel-viewport-height: 100vh;
+  /* A theme can use a nearly transparent tint with blur disabled. Keep the dialog surface opaque. */
+  --th-panel-tint: var(--ui-paper, var(--SmartThemeBlurTintColor, #12131b));
+  --th-panel-surface: rgb(from var(--th-panel-tint) r g b / 1);
   --th-panel-top: max(16px, calc((var(--th-panel-viewport-height) - 760px) / 2), env(safe-area-inset-top, 0px));
   --th-panel-bottom: max(16px, env(safe-area-inset-bottom, 0px));
   --th-panel-available-height: min(760px, calc(var(--th-panel-viewport-height) - var(--th-panel-top) - var(--th-panel-bottom)));
@@ -1312,7 +1315,7 @@ import { convertV1Backup, readV1Favorites } from './v1-migration.js';
 }
 
 #${PANEL_ID} {
-  --th-bg-color: var(--SmartThemeBlurTintColor, rgba(18, 19, 27, 0.95));
+  --th-bg-color: var(--th-panel-surface, var(--th-panel-tint));
   --th-text-color: var(--SmartThemeBodyColor, var(--text-color-high, #f5f6ff));
   --th-muted-color: var(--SmartThemeEmColor, rgba(255, 255, 255, 0.75));
   --th-border-color: var(--SmartThemeBorderColor, rgba(129, 140, 248, 0.28));
@@ -1342,7 +1345,8 @@ import { convertV1Backup, readV1Favorites } from './v1-migration.js';
   padding: 18px 20px;
   z-index: 2147483000;
   border: 1px solid color-mix(in srgb, var(--th-border-color) 100%, transparent);
-  background: color-mix(in srgb, var(--th-bg-color) 96%, transparent);
+  background: var(--th-panel-tint);
+  background: var(--th-panel-surface, var(--th-panel-tint));
   color: var(--th-text-color);
   box-shadow: 0 28px 60px color-mix(in srgb, var(--th-shadow-color) 72%, transparent);
   backdrop-filter: blur(var(--SmartThemeBlurStrength, 10px));
@@ -1406,7 +1410,7 @@ import { convertV1Backup, readV1Favorites } from './v1-migration.js';
   padding: 10px;
   border-radius: 14px;
   background: var(--th-bg-color);
-  background: rgb(from var(--th-bg-color) r g b / 96%);
+  background: var(--th-panel-surface, var(--th-panel-tint));
   border: 1px solid color-mix(in srgb, var(--th-border-color) 90%, transparent);
   box-shadow: 0 18px 45px color-mix(in srgb, var(--th-shadow-color) 68%, transparent);
   backdrop-filter: blur(calc(var(--SmartThemeBlurStrength, 10px) * 1.25));
@@ -1827,7 +1831,8 @@ import { convertV1Backup, readV1Favorites } from './v1-migration.js';
   width: min(680px, calc(100vw - 48px));
   max-height: var(--th-panel-height-limit);
   transform-origin: top center;
-  background: color-mix(in srgb, var(--SmartThemeBlurTintColor, rgba(18, 19, 27, 0.92)) 95%, transparent);
+  background: var(--th-panel-tint);
+  background: var(--th-panel-surface, var(--th-panel-tint));
   border: 1px solid color-mix(in srgb, var(--SmartThemeBorderColor, rgba(129, 140, 248, 0.25)) 80%, transparent);
   border-radius: 20px;
   padding: 0;
@@ -2350,7 +2355,8 @@ textarea[data-th-reading-font-css] {
   position: relative;
   width: min(720px, calc(100vw - 36px));
   max-height: calc(100vh - 72px);
-  background: color-mix(in srgb, var(--SmartThemeBlurTintColor, rgba(18, 19, 27, 0.92)) 95%, transparent);
+  background: var(--th-panel-tint);
+  background: var(--th-panel-surface, var(--th-panel-tint));
   border: 1px solid color-mix(in srgb, var(--SmartThemeBorderColor, rgba(129, 140, 248, 0.25)) 80%, transparent);
   border-radius: 18px;
   overflow: hidden;
@@ -2458,7 +2464,7 @@ textarea[data-th-reading-font-css] {
   padding: 12px 18px calc(18px + env(safe-area-inset-bottom, 0px));
   margin-top: 0;
   border-top: 1px solid color-mix(in srgb, var(--SmartThemeBorderColor, rgba(129, 140, 248, 0.18)) 80%, transparent);
-  background: color-mix(in srgb, var(--SmartThemeBlurTintColor, rgba(18, 19, 27, 0.86)) 95%, transparent);
+  background: var(--th-panel-surface, var(--th-panel-tint));
   backdrop-filter: blur(var(--SmartThemeBlurStrength, 12px));
 }
 
