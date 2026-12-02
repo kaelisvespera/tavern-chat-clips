@@ -8,7 +8,7 @@ import { freezeRenderedAppearance } from './rendered-appearance.js';
 import { openReaderRegexDialog } from './reader-regex-dialog.js';
 import { applyReaderRegex, captureReaderRules, excludeOverriddenReaderRules, formatReaderMarkdown, makeReaderRuleSet, normalizeReaderRules, parseReaderRegexFile, READER_REGEX_SET_PREFIX, READER_REGEX_UPLOADS_ID } from './reader-regex.js';
 import { loadReadingFontFaces, parseReadingFontCss, selectReadingFontFaces } from './reading-font-css.js';
-import { convertV1Backup, readV1Favorites } from './v1-migration.js';
+import { convertV1Backup, migrateV1Favorites } from './v1-migration.js';
 
 (() => {
   const parentWin = window.parent && window.parent !== window ? window.parent : window;
@@ -1217,7 +1217,7 @@ import { convertV1Backup, readV1Favorites } from './v1-migration.js';
 
   const state = {
     helper: null,
-    searchRequest: 0,
+    panelRequest: 0,
     highlightedElement: null,
     highlightTimer: null,
     keydownHandler: null,
@@ -2791,6 +2791,13 @@ textarea[data-th-reading-font-css] {
   animation: th-fade-in-up 0.4s cubic-bezier(0.2, 0.8, 0.2, 1) forwards;
   opacity: 0;
 }
+
+@media (prefers-reduced-motion: reduce) {
+  .th-animate-in {
+    animation: none;
+    opacity: 1;
+  }
+}
 `;
 
     doc.head.appendChild(style);
@@ -3347,7 +3354,14 @@ textarea[data-th-reading-font-css] {
         continue;
       }
 
-      await addFavoriteDB(norm);
+      try {
+        await addFavoriteDB(norm);
+      } catch (error) {
+        // Another tab can migrate the same UUID between the lookup and the insert.
+        if (!keepExisting || error?.name !== 'ConstraintError' || !await getFavoriteByUuidDB(norm.uuid)) throw error;
+        skipped++;
+        continue;
+      }
       if (isDeleted && norm.uuid) {
         try {
           await deleteFavoritePayloadByUuidDB(norm.uuid);
@@ -3809,15 +3823,6 @@ textarea[data-th-reading-font-css] {
       await deleteFavoriteDB(favId);
     }
     await reloadFavorites();
-    if (state.currentMode === 'favorites') {
-      renderFavorites();
-    } else if (state.currentMode === 'gallery') {
-      if (state.selectedCharacter) {
-        renderCharacterDetail(state.selectedCharacter);
-      } else {
-        renderGalleryList();
-      }
-    }
   }
 
   async function editFavoriteTitle(favId) {
@@ -4520,6 +4525,12 @@ textarea[data-th-reading-font-css] {
     }
   }
 
+  function animateListItem(item, index, delay = 30) {
+    if (index >= 8) return;
+    item.classList.add('th-animate-in');
+    item.style.animationDelay = index * delay + 'ms';
+  }
+
   function renderFavorites() {
     if (!elements) return;
 
@@ -4539,9 +4550,8 @@ textarea[data-th-reading-font-css] {
       .reverse()
       .forEach((fav, index) => {
         const row = doc.createElement('article');
-        row.classList.add('th-animate-in');
-        row.style.animationDelay = `${index * 0.03}s`;
-        row.className = 'th-chat-search-result th-animate-in';
+        row.className = 'th-chat-search-result';
+        animateListItem(row, index);
         row.style.position = 'relative';
 
         const editIcon = doc.createElement('i');
@@ -4608,27 +4618,46 @@ textarea[data-th-reading-font-css] {
       });
   }
 
+  function isPanelVisible(panel = elements) {
+    return panel?.panel.classList.contains('th-visible') ?? false;
+  }
+
+  function isCurrentPanelRequest(panel, mode, request) {
+    return elements === panel && isPanelVisible(panel) && panel.panel.isConnected
+      && state.currentMode === mode && state.panelRequest === request;
+  }
+
+  function renderFavoriteReadError(error) {
+    logger.error('[ChatSearch] favorite list read failed:', error);
+    elements.results.replaceChildren();
+    elements.counter.textContent = '读取收藏失败';
+    setEmptyMessage('读取收藏失败，请重试');
+  }
+
   async function reloadFavorites() {
-    if (state.currentMode === 'search') return performSearch();
+    const panel = elements;
+    if (!isPanelVisible(panel)) return;
+    const mode = state.currentMode;
+    if (mode === 'search') return performSearch();
 
-    const currentChatId = getCurrentChatId();
-
-    if (state.currentMode === 'favorites') {
-      // 收藏模式：只显示当前聊天的收藏
-      const allFavorites = currentChatId ? await getFavoritesByChatIdDB(currentChatId) : [];
-      if (state.currentMode !== 'favorites') return;
-      state.favorites = allFavorites.filter(fav => !fav.deletedAt && isFavoriteChat(fav));
-      renderFavorites();
-    } else if (state.currentMode === 'gallery') {
-      // 展馆模式：显示所有角色的所有收藏（全局通用）
-      const allFavorites = await getAllFavoritesDB({ includePayload: false });
-      if (state.currentMode !== 'gallery') return;
-      state.favorites = allFavorites.filter(fav => !fav.deletedAt);
-      if (state.selectedCharacter) {
-        renderCharacterDetail(state.selectedCharacter);
-      } else {
-        renderGalleryList();
+    const request = ++state.panelRequest;
+    try {
+      if (mode === 'favorites') {
+        const chatId = getCurrentChatId();
+        const favorites = chatId ? await getFavoritesByChatIdDB(chatId) : [];
+        if (!isCurrentPanelRequest(panel, mode, request)) return;
+        if (chatId !== getCurrentChatId()) return reloadFavorites();
+        state.favorites = favorites.filter(fav => !fav.deletedAt && isFavoriteChat(fav));
+        renderFavorites();
+      } else if (mode === 'gallery') {
+        const favorites = await getAllFavoritesDB({ includePayload: false });
+        if (!isCurrentPanelRequest(panel, mode, request)) return;
+        state.favorites = favorites.filter(fav => !fav.deletedAt);
+        if (state.selectedCharacter) renderCharacterDetail(state.selectedCharacter);
+        else renderGalleryList();
       }
+    } catch (error) {
+      if (isCurrentPanelRequest(panel, mode, request)) renderFavoriteReadError(error);
     }
   }
 
@@ -4685,8 +4714,8 @@ textarea[data-th-reading-font-css] {
 
     characters.forEach((char, index) => {
       const card = doc.createElement('div');
-      card.className = 'th-character-card th-animate-in';
-      card.style.animationDelay = `${index * 0.05}s`;
+      card.className = 'th-character-card';
+      animateListItem(card, index, 50);
 
       const date = new Date(char.lastFavoriteDate);
       const dateDiv = doc.createElement('div');
@@ -4712,6 +4741,8 @@ textarea[data-th-reading-font-css] {
         const coverImg = doc.createElement('img');
         coverImg.className = 'th-card-cover';
         coverImg.alt = '封面';
+        coverImg.loading = 'lazy';
+        coverImg.decoding = 'async';
         coverImg.src = char.coverImage || `/characters/${char.characterAvatar}`;
         card.appendChild(coverImg);
       }
@@ -4751,8 +4782,8 @@ textarea[data-th-reading-font-css] {
 
     sortedFavs.forEach((fav, index) => {
       const card = doc.createElement('div');
-      card.className = 'th-favorite-card-horizontal th-animate-in';
-      card.style.animationDelay = `${index * 0.03}s`;
+      card.className = 'th-favorite-card-horizontal';
+      animateListItem(card, index);
 
       const wrapper = doc.createElement('div');
       wrapper.className = 'th-card-wrapper';
@@ -4783,6 +4814,8 @@ textarea[data-th-reading-font-css] {
         const img = doc.createElement('img');
         img.className = 'th-card-cover-large';
         img.alt = '消息图片';
+        img.loading = 'lazy';
+        img.decoding = 'async';
         img.src = fav.coverThumbnail;
         wrapper.appendChild(img);
       }
@@ -4823,7 +4856,12 @@ textarea[data-th-reading-font-css] {
   function switchMode(mode) {
     if (!elements) return;
     state.readingRequest++;
-    state.currentMode = mode;
+    if (state.currentMode !== mode) {
+      elements.results.replaceChildren();
+      elements.counter.textContent = '正在读取…';
+      setEmptyMessage('');
+      state.currentMode = mode;
+    }
 
     elements.searchTab.classList.toggle('th-tab-active', mode === 'search');
     elements.favTab.classList.toggle('th-tab-active', mode === 'favorites');
@@ -4854,17 +4892,15 @@ textarea[data-th-reading-font-css] {
 
     if (!nextState) {
       state.readingRequest++;
+      state.panelRequest++;
     } else {
-      // 打开面板时重新加载当前模式的数据
-      if (state.currentMode === 'favorites' || state.currentMode === 'gallery') {
-        void reloadFavorites();
-      } else if (elements.input.value.trim()) {
-        void performSearch();
-      }
+      if (!visible) void reloadFavorites();
       if (focusInput && state.currentMode === 'search') {
-        requestAnimationFrame(() => {
-          elements.input.focus();
-          elements.input.select();
+        const panel = elements;
+        parentWin.requestAnimationFrame(() => {
+          if (elements !== panel || !isPanelVisible(panel) || state.currentMode !== 'search') return;
+          panel.input.focus();
+          panel.input.select();
         });
       }
     }
@@ -4894,10 +4930,10 @@ textarea[data-th-reading-font-css] {
   }
 
   async function performSearch() {
-    if (!elements || state.currentMode !== 'search') return;
-
     const panel = elements;
-    const request = ++state.searchRequest;
+    if (!isPanelVisible(panel) || state.currentMode !== 'search') return;
+
+    const request = ++state.panelRequest;
     const raw = panel.input.value.trim();
     const keywords = raw.toLowerCase().split(/\s+/).filter(Boolean);
     if (!raw) {
@@ -4905,21 +4941,18 @@ textarea[data-th-reading-font-css] {
       return;
     }
 
-    const isCurrent = () => elements === panel && request === state.searchRequest && state.currentMode === 'search'
-      && panel.input.value.trim() === raw && panel.panel.isConnected;
+    const isCurrent = () => isCurrentPanelRequest(panel, 'search', request) && panel.input.value.trim() === raw;
     try {
-      const favorites = (await getAllFavoritesDB({ includePayload: false })).filter(fav => {
-        const text = `${fav.title ?? ''}\n${fav.subtitle ?? ''}`.toLowerCase();
-        return !fav.deletedAt && keywords.every(term => text.includes(term));
+      const allFavorites = await getAllFavoritesDB({ includePayload: false });
+      if (!isCurrent()) return;
+      const favorites = allFavorites.filter(fav => {
+        const text = (fav.title ?? '') + '\n' + (fav.subtitle ?? '');
+        const searchable = text.toLowerCase();
+        return !fav.deletedAt && keywords.every(term => searchable.includes(term));
       });
-      if (isCurrent()) renderResults(favorites, keywords);
+      renderResults(favorites, keywords);
     } catch (error) {
-      logger.error('[ChatSearch] favorite search failed:', error);
-      if (isCurrent()) {
-        elements.results.innerHTML = '';
-        elements.counter.textContent = '读取收藏失败';
-        setEmptyMessage('读取收藏失败，请重试');
-      }
+      if (isCurrent()) renderFavoriteReadError(error);
     }
   }
 
@@ -4993,27 +5026,33 @@ textarea[data-th-reading-font-css] {
     }
   }
 
+  let screenshotLibLoad = null;
+
   function loadScreenshotLib() {
     const lib = window.modernScreenshot || parentWin.modernScreenshot;
-    if (lib) {
-      return Promise.resolve(lib);
-    }
+    if (lib) return Promise.resolve(lib);
+    if (screenshotLibLoad) return screenshotLibLoad;
 
     // Load the packaged browser build so PNG export also works offline.
-    return new Promise((resolve, reject) => {
+    screenshotLibLoad = new Promise((resolve, reject) => {
       const script = doc.createElement('script');
       script.src = new URL('./vendor/modern-screenshot-4.7.0.js', import.meta.url).href;
+      function fail(message) {
+        script.remove();
+        reject(new Error(message));
+      }
       script.onload = () => {
         const loadedLib = window.modernScreenshot || parentWin.modernScreenshot;
-        if (!loadedLib) {
-          reject(new Error('modern-screenshot loaded but global not found'));
-          return;
-        }
-        resolve(loadedLib);
+        if (loadedLib) resolve(loadedLib);
+        else fail('modern-screenshot loaded but global not found');
       };
-      script.onerror = () => reject(new Error('Failed to load modern-screenshot'));
+      script.onerror = () => fail('Failed to load modern-screenshot');
       doc.head.appendChild(script);
+    }).catch(error => {
+      screenshotLibLoad = null;
+      throw error;
     });
+    return screenshotLibLoad;
   }
 
   async function init() {
@@ -5026,8 +5065,7 @@ textarea[data-th-reading-font-css] {
       logger.warn('[ChatSearch] failed to load reader regex:', error);
     }
     try {
-      const favorites = await readV1Favorites();
-      await importFavorites(favorites, { keepExisting: true });
+      await migrateV1Favorites(db, STORE_NAME, batch => importFavorites(batch, { keepExisting: true }));
     } catch (error) {
       logger.warn('[ChatSearch] migration from version 1.0.0 failed:', error);
     }
@@ -5051,10 +5089,6 @@ textarea[data-th-reading-font-css] {
     // 初始化时不需要加载收藏，等用户切换到对应标签页时再加载
     state.favorites = [];
 
-    loadScreenshotLib().catch(error => {
-      logger.warn('[ChatSearch] screenshot lib load failed:', error);
-    });
-
     injectStyle();
     buildUI();
     watchPanelTheme();
@@ -5076,7 +5110,7 @@ textarea[data-th-reading-font-css] {
         switchMode('gallery');
         openPanel();
       },
-      version: '1.2.13',
+      version: '1.2.14',
     };
   }
 

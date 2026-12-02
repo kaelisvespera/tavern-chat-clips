@@ -8,6 +8,11 @@ function escapeText(value) {
   return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\r\n?|\n/g, '<br>');
 }
 
+function favoriteUuid(id) {
+  const original = id.startsWith('legacy:') ? id.slice('legacy:'.length) : '';
+  return original || `${format}-v1:${id}`;
+}
+
 function convertClip(clip) {
   if (!clip || !text(clip.id)) return null;
 
@@ -18,10 +23,9 @@ function convertClip(clip) {
   if (!message && !images.length) return null;
 
   const messageId = Number.isInteger(clip.floor) && clip.floor >= 0 ? clip.floor : null;
-  const nativeUuid = clip.id.startsWith('legacy:') ? clip.id.slice('legacy:'.length) : '';
   const imageMarkup = images.map(({ thumbnail }) => `<img src="${thumbnail}" alt="消息图片">`).join('');
   return {
-    uuid: nativeUuid || `${format}-v1:${clip.id}`,
+    uuid: favoriteUuid(clip.id),
     messageId,
     chatId: text(clip.chatId) || 'unknown',
     characterId: 'unknown',
@@ -55,8 +59,8 @@ function readRequest(request) {
   });
 }
 
-export async function readV1Favorites(indexedDB = globalThis.indexedDB) {
-  if (!indexedDB) return [];
+export async function migrateV1Favorites(targetDatabase, favoritesStore, importBatch, indexedDB = globalThis.indexedDB) {
+  if (!indexedDB) return;
 
   const request = indexedDB.open(format);
   let missing = false;
@@ -69,15 +73,27 @@ export async function readV1Favorites(indexedDB = globalThis.indexedDB) {
   try {
     database = await readRequest(request);
   } catch (error) {
-    if (missing) return [];
+    if (missing) return;
     throw error;
   }
 
   try {
-    if (!database.objectStoreNames.contains('clips')) return [];
-    const transaction = database.transaction('clips', 'readonly');
-    const records = await readRequest(transaction.objectStore('clips').getAll());
-    return records.map(convertClip).filter(Boolean);
+    if (!database.objectStoreNames.contains('clips')) return;
+    const sourceStore = () => database.transaction('clips', 'readonly').objectStore('clips');
+    const ids = (await readRequest(sourceStore().getAllKeys())).filter(id => typeof id === 'string' && id.length);
+    // The v1 primary key is clip.id. Check the UUID index before cloning text and images.
+    const batchSize = 32;
+    for (let start = 0; start < ids.length; start += batchSize) {
+      const batch = ids.slice(start, start + batchSize);
+      const index = targetDatabase.transaction(favoritesStore).objectStore(favoritesStore).index('uuid');
+      const existing = await Promise.all(batch.map(id => readRequest(index.getKey(favoriteUuid(id)))));
+      const missingIds = batch.filter((id, i) => existing[i] === undefined);
+      if (!missingIds.length) continue;
+
+      const clips = sourceStore();
+      const records = await Promise.all(missingIds.map(id => readRequest(clips.get(id))));
+      await importBatch(records.map(convertClip).filter(Boolean));
+    }
   } finally {
     database.close();
   }

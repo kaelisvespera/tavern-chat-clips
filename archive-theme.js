@@ -129,13 +129,14 @@ export function applyArchiveCardTheme(root, isFrame = false) {
     }).map(side => ['border-' + side + '-color', ink]);
   }
 
-  function visit(element, tone, insideCard) {
+  function visit(element, tone, insideCard, frozenParent = false) {
     if (element.matches('script, style, template, iframe, svg, canvas, img, video, audio, pre, code, .mes_img_container')) return;
     const isProse = element.matches(READER_PROSE);
+    const frozen = frozenParent || (!isFrame && element.matches(FROZEN));
     const isCard = insideCard || (element !== root && !isProse
       && (element.matches(FROZEN) || element.hasAttribute(AUTHORED) || element.hasAttribute('class') || element.hasAttribute('style')));
     if (!isCard) {
-      for (const child of element.children) visit(child, tone, false);
+      for (const child of element.children) visit(child, tone, false, frozen);
       return;
     }
 
@@ -153,7 +154,8 @@ export function applyArchiveCardTheme(root, isFrame = false) {
     const id = decorated.length;
     const selector = '[data-th-archive-ink="' + id + '"]';
     const before = pseudoRules.length;
-    for (const pseudo of ['::before', '::after']) {
+    // Frozen snapshots mark every element whose generated ornament was saved.
+    for (const pseudo of frozen && !element.hasAttribute('data-th-frozen-pseudo') ? [] : ['::before', '::after']) {
       const paint = view.getComputedStyle(element, pseudo);
       if (paint.content === 'none' || paint.content === 'normal') continue;
       const changes = borderPaint(paint, ink, true);
@@ -165,7 +167,7 @@ export function applyArchiveCardTheme(root, isFrame = false) {
     }
     if (pseudoRules.length > before) decorated.push(element);
 
-    for (const child of element.children) visit(child, nextTone, true);
+    for (const child of element.children) visit(child, nextTone, true, frozen);
   }
 
   visit(root, BODY, isFrame);
