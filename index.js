@@ -8,6 +8,7 @@ import { freezeRenderedAppearance } from './rendered-appearance.js';
 import { openReaderRegexDialog } from './reader-regex-dialog.js';
 import { applyReaderRegex, captureReaderRules, excludeOverriddenReaderRules, formatReaderMarkdown, makeReaderRuleSet, normalizeReaderRules, parseReaderRegexFile, READER_REGEX_SET_PREFIX, READER_REGEX_UPLOADS_ID } from './reader-regex.js';
 import { loadReadingFontFaces, parseReadingFontCss, selectReadingFontFaces } from './reading-font-css.js';
+import { preparePagedScreenshot } from './screenshot-pages.js';
 import { convertV1Backup, migrateV1Favorites } from './v1-migration.js';
 
 (() => {
@@ -54,6 +55,7 @@ import { convertV1Backup, migrateV1Favorites } from './v1-migration.js';
   const STAGED_PREVIEW = '.mes-code-preview-placeholder, .mes-code-preview-pending';
   const frameLoads = new WeakMap();
   const favoriteBodyLoads = new WeakMap();
+  const readerImageThumbnails = new WeakMap();
   const READING_SIZE_KEY = 'th-chat-search-reading-size';
   const READING_SIZE_DEFAULT = 100;
   const READING_SIZE_MIN = 80;
@@ -424,6 +426,18 @@ import { convertV1Backup, migrateV1Favorites } from './v1-migration.js';
     }
   }
 
+  function copyRenderedFrameControls(source, clone) {
+    const controls = 'input:not([type="password"]):not([type="file"]), textarea, option';
+    const liveControls = Array.from(source.querySelectorAll(controls));
+    clone.querySelectorAll(controls).forEach((node, index) => {
+      const live = liveControls[index];
+      if (node.matches('textarea')) node.textContent = live.value;
+      else if (node.matches('option')) node.toggleAttribute('selected', live.selected);
+      else if (['checkbox', 'radio'].includes(live.type)) node.toggleAttribute('checked', live.checked);
+      else node.setAttribute('value', live.value);
+    });
+  }
+
   function serializeRenderedFrame(frameDoc) {
     const clone = frameDoc.documentElement.cloneNode(true);
     const sheetSelector = 'style, link[rel~="stylesheet"]';
@@ -448,15 +462,7 @@ import { convertV1Backup, migrateV1Favorites } from './v1-migration.js';
       }
     });
 
-    const controls = 'input:not([type="password"]):not([type="file"]), textarea, option';
-    const liveControls = Array.from(frameDoc.querySelectorAll(controls));
-    clone.querySelectorAll(controls).forEach((node, index) => {
-      const live = liveControls[index];
-      if (node.matches('textarea')) node.textContent = live.value;
-      else if (node.matches('option')) node.toggleAttribute('selected', live.selected);
-      else if (['checkbox', 'radio'].includes(live.type)) node.toggleAttribute('checked', live.checked);
-      else node.setAttribute('value', live.value);
-    });
+    copyRenderedFrameControls(frameDoc, clone);
     return clone.outerHTML;
   }
 
@@ -1232,6 +1238,7 @@ import { convertV1Backup, migrateV1Favorites } from './v1-migration.js';
     selectedCharacter: null,
     actionsPopoverOpen: false,
     jumpInProgress: false,
+    screenshotInProgress: false,
     renderEpoch: 0,
   };
 
@@ -1874,6 +1881,22 @@ import { convertV1Backup, migrateV1Favorites } from './v1-migration.js';
     opacity: 1;
     transform: scale(1);
   }
+}
+
+.th-screenshot-progress {
+  position: fixed;
+  z-index: 2147483647;
+  inset-inline-start: 50%;
+  inset-block-end: max(16px, env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  max-width: calc(100vw - 32px);
+  padding: 6px 12px;
+  border: 1px solid var(--SmartThemeBorderColor, #555);
+  border-radius: 18px;
+  background: var(--th-panel-surface, var(--th-panel-tint, #272727));
+  color: var(--SmartThemeBodyColor, #fff);
+  font-size: 13px;
+  pointer-events: none;
 }
 
 .th-modal-toolbar {
@@ -3927,6 +3950,7 @@ textarea[data-th-reading-font-css] {
         const originalSrc = imageData.originalSrc;
         const thumbnail = imageData.thumbnail;
 
+        readerImageThumbnails.set(img, thumbnail);
         img.src = originalSrc;
 
         const fallbackToThumbnail = () => {
@@ -3993,150 +4017,218 @@ textarea[data-th-reading-font-css] {
     return pages;
   }
 
-  async function exportModalAsImage() {
-    const modal = doc.getElementById(MODAL_ID);
-    if (!modal || !state.modalVisible) return;
+  // Preserve the loaded frame styles, reading font, and open details in the export copy.
+  function copyScreenshotFrames(source, copy, thumbnails) {
+    for (const image of source.querySelectorAll('img')) {
+      const thumbnail = readerImageThumbnails.get(image);
+      if (thumbnail && image.src !== thumbnail) thumbnails.set(image.src, thumbnail);
+    }
+    const originalFrames = source.querySelectorAll(`${FRAME_MARKER} > iframe`);
+    const copiedFrames = copy.querySelectorAll(`${FRAME_MARKER} > iframe`);
+    originalFrames.forEach((frame, i) => {
+      const frameDoc = frame.contentDocument;
+      if (!frameDoc?.body || frameDoc.URL !== 'about:srcdoc') return;
+      const html = frameDoc.documentElement.cloneNode(true);
+      copyRenderedFrameControls(frameDoc, html);
+      const selector = 'style[data-th-archive-theme]';
+      const rules = frameDoc.head.querySelector(selector)?.sheet?.cssRules;
+      if (rules?.length) html.querySelector(selector).textContent = Array.from(rules, rule => rule.cssText).join('\n');
+      copyScreenshotFrames(frameDoc.body, html, thumbnails);
+      html.querySelectorAll('img[loading="lazy"]').forEach(img => { img.loading = 'eager'; });
+      copiedFrames[i].srcdoc = '<!doctype html>' + html.outerHTML;
+    });
+  }
 
-    const body = modal.querySelector('.th-modal-body');
-    if (!body) return;
+  async function prepareScreenshotLayout(content, thumbnails, isCurrent) {
+    const frameSelector = `${FRAME_MARKER} > iframe`;
+    const deadline = Date.now() + 5000;
+    const view = content.ownerDocument.defaultView;
 
-    // 确保加载 modern-screenshot
-    let screenshotLib = window.modernScreenshot || parentWin.modernScreenshot;
-    if (!screenshotLib) {
-      try {
-        screenshotLib = await loadScreenshotLib();
-      } catch (error) {
-        logger.error('[ChatSearch] failed to load screenshot library:', error);
-        notifier?.error?.('导出失败：无法加载截图库');
-        return;
-      }
+    async function collectFrames(root) {
+      const groups = await Promise.all(Array.from(root.querySelectorAll(frameSelector), async frame => {
+        let frameDoc = frame.contentDocument;
+        while (isCurrent() && Date.now() < deadline
+          && (frameDoc?.URL !== 'about:srcdoc' || frameDoc.readyState === 'loading')) {
+          await new Promise(resolve => view.setTimeout(resolve, 25));
+          frameDoc = frame.contentDocument;
+        }
+        if (!isCurrent()) return [];
+        if (frameDoc?.URL !== 'about:srcdoc' || !frameDoc.body) throw new Error('Screenshot frame did not load');
+        return [frame, ...await collectFrames(frameDoc.body)];
+      }));
+      return groups.flat();
     }
 
-    const content = modal.querySelector('.th-modal-content');
-    const originalBodyOverflow = body.style.overflow;
-    const originalBodyMaxHeight = body.style.maxHeight;
-    const originalBodyQuotes = body.style.quotes;
-    const originalScrollTop = body.scrollTop;
+    const frames = await collectFrames(content);
+    if (!isCurrent()) return [];
+    const roots = [content, ...frames.map(frame => frame.contentDocument.body)];
+    const images = roots.flatMap(root => Array.from(root.querySelectorAll('img')));
+    async function decode(assets, timeout) {
+      if (!assets.length) return;
+      let timer;
+      try {
+        await Promise.race([
+          Promise.allSettled(assets.map(image => image.decode())),
+          new Promise(resolve => { timer = view.setTimeout(resolve, timeout); }),
+        ]);
+      } finally {
+        view.clearTimeout(timer);
+      }
+    }
+    images.forEach(image => { if (image.loading === 'lazy') image.loading = 'eager'; });
+    await decode(images, 1800);
+    if (!isCurrent()) return [];
+    const fallbackImages = images.filter(image => {
+      const thumbnail = thumbnails.get(image.src);
+      if (image.naturalWidth || !thumbnail) return false;
+      image.removeAttribute('srcset');
+      image.src = thumbnail;
+      return true;
+    });
+    await decode(fallbackImages, 500);
+    if (!isCurrent()) return [];
+    await Promise.all([...new Set(roots.map(root => root.ownerDocument))].map(frameDoc => {
+      frameDoc.body.getBoundingClientRect();
+      return frameDoc.fonts.ready;
+    }));
+    if (!isCurrent()) return [];
+    return frames;
+  }
 
-    const originalContentOverflow = content.style.overflow;
-    const originalContentMaxHeight = content.style.maxHeight;
-    const originalContentHeight = content.style.height;
+  function fixScreenshotQuotes(svg) {
+    const style = svg.querySelector('style');
+    if (style) style.textContent = style.textContent.replace(
+      /(content:\s*)'((?:no-)?(?:open|close)-quote)'(?=;)/g, '$1$2');
+  }
 
-    const replacements = [];
-    const hiddenButtons = [];
-    const frameSelector = `${FRAME_MARKER} > iframe`;
-    const orderedFrames = [];
-    let imageShadows = [];
+  async function exportModalAsImage(event) {
+    if (state.screenshotInProgress || !state.modalVisible) return;
+    const button = event.currentTarget;
+    const readerContent = button.closest('.th-modal-content');
+    const readerBody = readerContent?.querySelector('.th-modal-body');
+    if (!readerBody) return;
+    const modal = readerContent.closest(`#${MODAL_ID}`);
+    const request = state.readingRequest;
+    const isCurrent = () => state.modalVisible && state.readingRequest === request && readerContent.isConnected;
+
+    state.screenshotInProgress = true;
+    button.disabled = true;
+    let stage;
+    let progress;
     let savedPages = 0;
-
     try {
-      const context = parentWin.SillyTavern?.getContext?.();
-      const userName = context?.name1;
-      let shouldReplace = false;
+      const userName = parentWin.SillyTavern?.getContext?.()?.name1;
+      const choice = userName
+        ? await askText('导出截图选项：\n\n输入 1 - 替换用户名为 {{user}}\n输入 2 - 保持原用户名', '2')
+        : '2';
+      if (choice === null || !isCurrent()) return;
 
-      if (userName) {
-        const choice = await askText('导出截图选项：\n\n输入 1 - 替换用户名为 {{user}}\n输入 2 - 保持原用户名', '2');
-        if (choice === null) return;
-        if (choice === '1') shouldReplace = true;
-      }
+      progress = doc.createElement('div');
+      progress.className = 'th-screenshot-progress';
+      progress.setAttribute('role', 'status');
+      progress.textContent = '正在准备截图…';
+      doc.body.appendChild(progress);
 
-      const buttonsToHide = content.querySelectorAll('.th-modal-toolbar, .th-modal-nav');
-      buttonsToHide.forEach(btn => {
-        hiddenButtons.push({ element: btn, originalDisplay: btn.style.display });
-        btn.style.display = 'none';
-      });
+      const screenshotLib = await loadScreenshotLib();
+      await favoriteBodyLoads.get(readerBody);
+      await Promise.all(favoriteFrames(readerBody).map(frame => frameLoads.get(frame)));
+      await readingFontTasks.get(readerBody);
+      if (!isCurrent()) return;
 
-      await favoriteBodyLoads.get(body);
-      const topFrames = Array.from(content.querySelectorAll(frameSelector));
-      await Promise.all(topFrames.map(frame => frameLoads.get(frame)));
-      await readingFontTasks.get(body);
-      function collectFrames(frames, offset = 0) {
-        for (const frame of frames) {
-          orderedFrames.push({ frame, offset });
-          const nested = frame.contentDocument?.querySelectorAll(frameSelector);
-          if (nested?.length) collectFrames(nested, offset + frame.getBoundingClientRect().top);
-        }
-      }
+      const themeBg = parentWin.getComputedStyle(doc.body).getPropertyValue('--SmartThemeBlurTintColor').trim();
+      const backgroundColor = opaqueThemeColor(doc, themeBg || parentWin.getComputedStyle(readerContent).backgroundColor);
+      const isMobile = parentWin.innerWidth <= 768 && ('ontouchstart' in parentWin || parentWin.navigator.maxTouchPoints > 0);
+      const scale = isMobile ? 1.5 : 2;
+      const width = readerContent.offsetWidth;
 
-      collectFrames(topFrames);
-      await Promise.all([doc.fonts.ready, ...orderedFrames.map(({ frame }) => frame.contentDocument?.fonts?.ready)]);
+      stage = doc.createElement('div');
+      stage.inert = true;
+      stage.setAttribute('aria-hidden', 'true');
+      stage.style.cssText = 'position:fixed;left:-10000px;top:0;pointer-events:none;';
+      const content = readerContent.cloneNode(true);
+      const body = content.querySelector('.th-modal-body');
+      content.querySelectorAll('.th-modal-toolbar, .th-modal-nav').forEach(element => element.remove());
+      Object.assign(content.style, { width: width + 'px', boxSizing: 'border-box', overflow: 'visible',
+        maxHeight: 'none', height: 'auto', animation: 'none' });
+      Object.assign(body.style, { overflow: 'visible', maxHeight: 'none', quotes: 'none' });
+      const thumbnails = new Map();
+      copyScreenshotFrames(readerBody, body, thumbnails);
+      stage.appendChild(content);
+      // Keep the same reader-scoped CSS and inherited theme tokens.
+      modal.appendChild(stage);
 
-      if (shouldReplace && userName) {
-        const roots = [body, ...orderedFrames.map(({ frame }) => frame.contentDocument?.body).filter(Boolean)];
+      const frames = await prepareScreenshotLayout(content, thumbnails, isCurrent);
+      if (!isCurrent()) return;
+      const roots = [body, ...frames.map(frame => frame.contentDocument.body)];
+      if (choice === '1') {
         const pattern = new RegExp(escapeRegExp(userName), 'g');
         for (const root of roots) {
           const walker = root.ownerDocument.createTreeWalker(root, NodeFilter.SHOW_TEXT);
           let node;
           while ((node = walker.nextNode())) {
-            if (node.parentElement?.closest('style')) continue;
-            if (node.nodeValue && node.nodeValue.includes(userName)) {
-              replacements.push({ node, original: node.nodeValue });
-              node.nodeValue = node.nodeValue.replace(pattern, '{{user}}');
-            }
+            if (!node.parentElement?.closest('style, script')) node.data = node.data.replace(pattern, '{{user}}');
           }
         }
       }
+      if (isMobile) body.querySelectorAll('img').forEach(img => img.style.setProperty('box-shadow', 'none'));
+      for (const frame of frames.toReversed()) fitFavoriteFrame(frame);
 
-      // 展开内容以进行长截图
-      body.style.overflow = 'visible';
-      body.style.maxHeight = 'none';
-      body.style.quotes = 'none';
-
-      content.style.overflow = 'visible';
-      content.style.maxHeight = 'none';
-      content.style.height = 'auto';
-      for (const { frame } of orderedFrames.toReversed()) fitFavoriteFrame(frame);
-
-      // Capture offsets after layout expands and replacement text has been reflowed.
-      orderedFrames.length = 0;
-      collectFrames(topFrames);
-
-      const themeBg = parentWin.getComputedStyle(doc.body).getPropertyValue('--SmartThemeBlurTintColor').trim();
-      const opaqueBg = opaqueThemeColor(doc, themeBg || parentWin.getComputedStyle(content).backgroundColor);
-
-      // 使用更可靠的移动端检测：结合屏幕宽度和触摸设备检测
-      const isMobile = window.innerWidth <= 768 && ('ontouchstart' in window || navigator.maxTouchPoints > 0);
-      const scale = isMobile ? 1.5 : 2;
-
-      // 移动端临时移除图片阴影，避免高分辨率下阴影位移
-      if (isMobile) {
-        body.querySelectorAll('img').forEach(img => {
-          const originalShadow = img.style.boxShadow;
-          const priority = img.style.getPropertyPriority('box-shadow');
-          imageShadows.push({ element: img, originalShadow, priority });
-          img.style.setProperty('box-shadow', 'none');
-        });
-      }
-
+      const offsets = new Map();
+      const positionedFrames = frames.map(frame => {
+        const offset = offsets.get(frame.ownerDocument.defaultView.frameElement) ?? 0;
+        offsets.set(frame, offset + frame.getBoundingClientRect().top);
+        return { frame, offset };
+      });
       const height = content.offsetHeight;
-      const width = content.offsetWidth;
-      const pages = screenshotPages(content, orderedFrames, height, Math.floor(MAX_SCREENSHOT_HEIGHT_PX / scale));
+      const pages = screenshotPages(content, positionedFrames, height, Math.floor(MAX_SCREENSHOT_HEIGHT_PX / scale));
       const basename = `favorite-${Date.now()}`;
-      if (pages.length > 1) notifier?.info?.(`正在分成 ${pages.length} 张 PNG 导出。`);
+      const options = { backgroundColor, scale, onCreateForeignObjectSvg: fixScreenshotQuotes };
+      let renderPage;
+      if (pages.length > 1) {
+        try {
+          renderPage = await preparePagedScreenshot(screenshotLib, content, { ...options, width, height });
+        } catch (error) {
+          logger.warn('[ChatSearch] could not prepare shared screenshot SVG:', error);
+        }
+      }
+      if (!isCurrent()) return;
 
       for (const [index, page] of pages.entries()) {
-        const options = { quality: 0.8, backgroundColor: opaqueBg, scale,
-          onCreateForeignObjectSvg(svg) {
-            // modern-screenshot quotes generated content, even when it is a CSS quote keyword.
-            const style = svg.querySelector('style');
-            if (style) style.textContent = style.textContent.replace(
-              /(content:\s*)'((?:no-)?(?:open|close)-quote)'(?=;)/g, '$1$2');
-            if (pages.length > 1) {
+        progress.textContent = pages.length === 1 ? '正在生成截图…' : `正在生成第 ${index + 1}/${pages.length} 张…`;
+        await new Promise(resolve => parentWin.setTimeout(resolve, 0));
+        let blob;
+        if (renderPage) {
+          try {
+            blob = await renderPage(page);
+          } catch (error) {
+            logger.warn('[ChatSearch] page rasterization failed, retrying via the screenshot library:', error);
+            renderPage = null;
+          }
+        }
+        if (!blob) {
+          if (!stage.isConnected || !isCurrent()) {
+            if (savedPages) throw new Error('Screenshot source closed before remaining pages could be recovered');
+            break;
+          }
+          const pageOptions = { ...options, type: 'image/png' };
+          if (pages.length > 1) {
+            pageOptions.width = width;
+            pageOptions.height = page.height;
+            pageOptions.onCloneNode = clone => clone.style.setProperty('height', `${height}px`, 'important');
+            pageOptions.onCreateForeignObjectSvg = svg => {
+              fixScreenshotQuotes(svg);
               const foreignObject = svg.querySelector('foreignObject');
               foreignObject.setAttribute('height', String(height));
               foreignObject.setAttribute('y', String(-page.top));
-            }
-          },
-        };
-        if (pages.length > 1) {
-          options.width = width;
-          options.height = page.height;
-          options.onCloneNode = clone => clone.style.setProperty('height', `${height}px`, 'important');
+            };
+          }
+          blob = await screenshotLib.domToBlob(content, pageOptions);
+          if (!isCurrent()) break;
         }
-        const blob = await screenshotLib.domToBlob(content, { ...options, type: 'image/png' });
         if (!blob) throw new Error('Unable to encode PNG');
         const pageNumber = String(index + 1).padStart(Math.max(2, String(pages.length).length), '0');
         const fileName = pages.length > 1 ? `${basename}-${pageNumber}.png` : `${basename}.png`;
+        progress.textContent = pages.length === 1 ? '正在保存截图…' : `正在保存第 ${index + 1}/${pages.length} 张…`;
         const result = await download(blob, fileName, 'image/png', { throwOnFailure: true });
         if (result?.delivered === false) break;
         savedPages++;
@@ -4145,32 +4237,11 @@ textarea[data-th-reading-font-css] {
       logger.error('[ChatSearch] failed to export screenshot:', error);
       notifier?.error?.(savedPages ? `导出中断，已保存 ${savedPages} 张 PNG。` : '导出截图失败，详见控制台。');
     } finally {
-      // 恢复用户名
-      replacements.forEach(({ node, original }) => {
-        node.nodeValue = original;
-      });
-
-      body.style.overflow = originalBodyOverflow;
-      body.style.maxHeight = originalBodyMaxHeight;
-      body.style.quotes = originalBodyQuotes;
-
-      content.style.overflow = originalContentOverflow;
-      content.style.maxHeight = originalContentMaxHeight;
-      content.style.height = originalContentHeight;
-      for (const { frame } of orderedFrames.toReversed()) fitFavoriteFrame(frame);
-      body.scrollTop = originalScrollTop;
-
-      // 恢复UI按钮
-      hiddenButtons.forEach(({ element, originalDisplay }) => {
-        element.style.display = originalDisplay;
-      });
-
-      // 恢复图片阴影（仅移动端）
-      if (imageShadows.length > 0) {
-        imageShadows.forEach(({ element, originalShadow, priority }) => {
-          element.style.setProperty('box-shadow', originalShadow, priority);
-        });
-      }
+      stage?.remove();
+      progress?.remove();
+      state.screenshotInProgress = false;
+      const currentButton = doc.getElementById(MODAL_ID)?.querySelector('.th-modal-export');
+      if (currentButton) currentButton.disabled = false;
     }
   }
 
@@ -4299,6 +4370,7 @@ textarea[data-th-reading-font-css] {
     const nextBtn = modal.querySelector('.th-modal-nav-next');
 
     closeBtn.addEventListener('click', closeReadingModal);
+    exportBtn.disabled = state.screenshotInProgress;
     exportBtn.addEventListener('click', exportModalAsImage);
     editBtn.addEventListener('click', () => void openFavoriteEditor(fav, readingList));
     loadBtn?.addEventListener('click', async () => {
@@ -5110,7 +5182,7 @@ textarea[data-th-reading-font-css] {
         switchMode('gallery');
         openPanel();
       },
-      version: '1.2.14',
+      version: '1.2.15',
     };
   }
 
